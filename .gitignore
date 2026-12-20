@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.superpowers/
+.streamlit/secrets.toml
+.env
+.env.*
+*.cookies.txt
+data/*.db
+data/*.db-*
+data/sat_cache/*
+data/uploads/*
+data/artifacts/*
+outputs/
+*.log

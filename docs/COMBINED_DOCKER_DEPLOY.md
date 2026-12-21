@@ -8,7 +8,7 @@ Live URLs:
 
 - YouTube Niche Hunter: <https://yt-niche.go.altare.global>
 - FreeLLMAPI dashboard/API: <https://yt-niche-llm.go.altare.global>
-- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-9a2fe816f7eb8844446e243b9bc75277ab242335`
+- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-92b6e176c3cdfb3b59c44c4ace330529665bf208`
 - Altare location: `cz-prg` (Prague); data folder: `/data`
 
 ## What this image contains
@@ -359,6 +359,50 @@ Persistence/ops:
 - [ ] Container health status is healthy (Altare console app health / deploy status).
 - [ ] Logs show no repeated `supervisord` restarts or `[config]` errors.
 
+### Fix 2026-12-22: scan stuck at 20% after missed SSE frames (`sha-92b6e176c3cdfb3b59c44c4ace330529665bf208`)
+
+- **Symptom:** after the previous deploy, a keyword scan stayed at
+  `20% — Đang tìm kiếm: ...` indefinitely; a manual page reload showed the scan
+  had actually finished and listed all merged channels.
+- **Root cause:** the backend job never hung (it finished in ~5s, 70+ channels;
+  the job slot was free and internal logs showed no errors). The browser's
+  `EventSource` connection stopped delivering frames (a silent stall/reconnect
+  around a redeploy). The frontend only updated progress from SSE: `applyHello`
+  ignored a reconnect `hello` whose `active_job` was `null` (leaving the stale
+  `running / 20%` snapshot in place), never refreshed `/api/session` on
+  reconnect, had no polling fallback while a job was active, and a failed
+  refresh after a terminal status was never retried. The server heartbeat was an
+  SSE comment (`: ping`), invisible to `EventSource`, so a dead stream could not
+  be detected.
+- **Fix:** all client-side reconciliation (`frontend/js/store.js`,
+  `app.js`, `api.js`) plus a named heartbeat in `web/server.py`:
+  - `applyHello` refreshes the full session snapshot on every SSE connect /
+    reconnect (also clearing stale `active_job: null`).
+  - `refreshSession` ignores out-of-order (older) responses; failed refreshes
+    retry with backoff (terminal status retries up to 5 times).
+  - `pushStatus` triggers a snapshot refresh for unknown job ids instead of
+    dropping early frames.
+  - While any job is active, `/api/session` is polled every 3s, and on tab
+    visibility/focus/pageshow, as a safety net.
+  - Heartbeat is now a named `event: ping` frame every ~15s; a watchdog replaces
+    the stream if no frame (including pings) arrives for 40s.
+  - New `tests/test_frontend_store.py` runs a Node harness covering these four
+    regressions (skipped when Node is unavailable).
+- **Deployed:** GitHub Actions run `50928518056` succeeded; pinned deploy
+  `sha-92b6e176c3cdfb3b59c44c4ace330529665bf208` went live at
+  `2026-12-21T23:49:45Z`. Startup logs show key reuse, `data ownership: app`,
+  all three supervisord programs `RUNNING`.
+- **Live verification (2026-12-22 06:50–07:00 UTC+7):** the Playwright repro
+  that previously stayed at `20%` after killing the SSE stream now self-heals
+  to `Hoàn tất.` with 72 rows before any reconnect (backend `last_job_state=done,
+  progress=100`), survives the reconnect `hello`, and logs no console errors.
+  Live `#trend` search `python` passed 8/8 (59 rows, no toast/console/HTTP
+  errors); basic smoke 18/18; versioned assets 19/19 match local bytes
+  (`?v=d0c3015cb965`); `GET /api/events` delivered `hello` and the named `ping`
+  event at 15.0s. Origin guard unchanged: public `Origin` passes (405 on an
+  unknown POST route), `https://evil.example` stays 403 `origin_denied`.
+  Unit suite: 134 tests OK.
+
 ### Fix 2026-12-22: same-origin guard behind Altare (`sha-9a2fe816f7eb8844446e243b9bc75277ab242335`)
 
 - **Symptom:** browser searches on the live YouTube host failed with the toast
@@ -483,6 +527,13 @@ Persistence/ops:
   did not match. Confirm the name is attached to the app, equals `LLM_HOST`
   (lowercased), and that Altare sends it in `X-Forwarded-Host`; fall back to an
   own-domain CNAME name as described in section 3.
+- **Keyword scan progress stuck at `20%` / results missing until reload:** the
+  browser's SSE stream was not delivering frames. Since `sha-92b6e17` the
+  frontend reconciles `/api/session` on SSE (re)connect, polls every 3s while a
+  job is active, and replaces a stream that misses 40s of named `ping`
+  heartbeats. If it still happens, check the browser Network tab for
+  `/api/events` and `/api/session`; no backend change is normally needed since
+  `GET /api/session` shows the true job state.
 - **`Origin không hợp lệ.` (403 `origin_denied`) on search/download/tool
   actions:** the browser sent a public `Origin` that did not match the scheme +
   host the app saw. Behind Altare, Caddy must forward the `X-Forwarded-Host`

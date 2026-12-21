@@ -514,7 +514,9 @@ def create_app() -> FastAPI:
                     try:
                         item = await asyncio.wait_for(queue.get(), timeout=15)
                     except asyncio.TimeoutError:
-                        yield ": ping\n\n"
+                        # Named event (not just an SSE comment) so the browser
+                        # can detect a silently dead stream and reconnect.
+                        yield _sse_frame("ping", {})
                         continue
                     yield _sse_frame(item["event"], item["data"])
             finally:

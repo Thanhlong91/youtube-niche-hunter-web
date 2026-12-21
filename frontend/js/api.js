@@ -33,22 +33,61 @@ export async function fetchJson(path, options = {}) {
   return data;
 }
 
-// Opens the SSE stream; returns a closer. EventSource reconnects on its own.
+// Opens the SSE stream and returns a closer. EventSource reconnects after
+// errors on its own; a watchdog also replaces a stream that died silently
+// (for example when a redeploy kills the upstream without closing the browser
+// connection). The server sends an `event: ping` frame every ~15s.
 export function openEvents({ onHello, onStatus, onLog, onDownload }) {
-  const source = new EventSource("/api/events");
-  source.addEventListener("hello", (event) => {
-    if (onHello) onHello(JSON.parse(event.data));
-  });
-  source.addEventListener("status", (event) => {
-    if (onStatus) onStatus(JSON.parse(event.data));
-  });
-  source.addEventListener("log", (event) => {
-    if (onLog) onLog(JSON.parse(event.data));
-  });
-  source.addEventListener("download", (event) => {
-    if (onDownload) onDownload(JSON.parse(event.data));
-  });
-  return () => source.close();
+  let source = null;
+  let closed = false;
+  let lastActivity = 0;
+
+  const touch = () => {
+    lastActivity = Date.now();
+  };
+  const listener = (handler) => (event) => {
+    touch();
+    if (!handler) return;
+    try {
+      handler(JSON.parse(event.data));
+    } catch (err) {
+      console.error("invalid SSE frame", err);
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    if (source) {
+      try {
+        source.close();
+      } catch (err) {
+        // ignore teardown errors; a fresh source is opened below
+      }
+    }
+    lastActivity = Date.now();
+    source = new EventSource("/api/events");
+    source.addEventListener("hello", listener(onHello));
+    source.addEventListener("ping", () => touch());
+    source.addEventListener("status", listener(onStatus));
+    source.addEventListener("log", listener(onLog));
+    source.addEventListener("download", listener(onDownload));
+  };
+
+  connect();
+  const watchdog = window.setInterval(() => {
+    if (!closed && Date.now() - lastActivity > 40000) connect();
+  }, 5000);
+  const onVisible = () => {
+    if (!document.hidden && Date.now() - lastActivity > 40000) connect();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  return () => {
+    closed = true;
+    window.clearInterval(watchdog);
+    document.removeEventListener("visibilitychange", onVisible);
+    if (source) source.close();
+  };
 }
 
 // Multipart upload (cookie file). No Content-Type header: the browser sets it

@@ -26,9 +26,31 @@ export function emit() {
   }
 }
 
+let refreshSeq = 0;
+let refreshRetryTimer = null;
+
 export async function refreshSession() {
-  state.session = await fetchJson("/api/session");
-  emit();
+  const seq = ++refreshSeq;
+  const session = await fetchJson("/api/session");
+  // A slow, older response must not overwrite a newer snapshot.
+  if (seq === refreshSeq) {
+    state.session = session;
+    emit();
+  }
+  return session;
+}
+
+function refreshWithRetry(attempts = 3, delayMs = 1500) {
+  refreshSession().catch((err) => {
+    console.error("session refresh failed", err);
+    if (attempts > 1) {
+      if (refreshRetryTimer !== null) clearTimeout(refreshRetryTimer);
+      refreshRetryTimer = setTimeout(() => {
+        refreshRetryTimer = null;
+        refreshWithRetry(attempts - 1, delayMs);
+      }, delayMs);
+    }
+  });
 }
 
 export function applyHello(payload) {
@@ -48,6 +70,10 @@ export function applyHello(payload) {
     state.session.download = payload.download || null;
   }
   emit();
+  // hello is also sent on every EventSource reconnect. Its active_job can be
+  // null when the job finished while the stream was dead, so never trust the
+  // partial hello fields alone: reconcile the full session snapshot.
+  refreshWithRetry(2, 1000);
 }
 
 export function pushLog(entry) {
@@ -64,19 +90,27 @@ const TERMINAL_STATES = new Set(["done", "failed", "cancelled"]);
 
 export function pushStatus(dto) {
   if (!state.session || !dto) return;
+  let matched = false;
   const active = state.session.active_job;
   if (active && dto.job_id === active.job_id) {
     state.session.active_job = dto;
+    matched = true;
   }
   for (const tool of Object.values(state.session.tools || {})) {
     if (tool.job && dto.job_id === tool.job.job_id) {
       tool.job = dto;
+      matched = true;
     }
   }
   emit();
   if (TERMINAL_STATES.has(dto.state)) {
     // Terminal: pull the fresh server state (merged results, tool results, …).
-    refreshSession().catch((err) => console.error("refresh after terminal failed", err));
+    // Retry a transient failure; otherwise results would be missing until reload.
+    refreshWithRetry(5, 2000);
+  } else if (!matched) {
+    // A status frame can arrive before the POST handler's refreshSession has
+    // captured the new job id. Pull the snapshot instead of dropping it.
+    refreshWithRetry(1);
   }
 }
 

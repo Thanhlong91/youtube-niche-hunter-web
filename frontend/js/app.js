@@ -259,6 +259,20 @@ async function boot() {
     onLog: (entry) => pushLog(entry),
     onDownload: (dto) => pushDownload(dto),
   });
+  // Safety net for missed SSE frames: while a job is active, reconcile the
+  // snapshot periodically so the UI can never stay stuck on a stale progress.
+  const revalidate = () => {
+    if (!state.session) return;
+    refreshSession().catch((err) => console.error("session revalidate failed", err));
+  };
+  window.setInterval(() => {
+    if (state.session && hasActiveWork(state.session)) revalidate();
+  }, 3000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) revalidate();
+  });
+  window.addEventListener("focus", revalidate);
+  window.addEventListener("pageshow", revalidate);
   window.addEventListener("hashchange", () => activate(tabFromHash()));
   activate(tabFromHash());
 }

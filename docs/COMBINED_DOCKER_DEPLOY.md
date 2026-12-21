@@ -8,7 +8,7 @@ Live URLs:
 
 - YouTube Niche Hunter: <https://yt-niche.go.altare.global>
 - FreeLLMAPI dashboard/API: <https://yt-niche-llm.go.altare.global>
-- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-65077683f6dc7170b64dc9668cd8af9e881ce272`
+- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-9a2fe816f7eb8844446e243b9bc75277ab242335`
 - Altare location: `cz-prg` (Prague); data folder: `/data`
 
 ## What this image contains
@@ -358,6 +358,35 @@ Persistence/ops:
       decrypt, YouTube watchlist/cache survive, and `.encryption-key` is mode 600.
 - [ ] Container health status is healthy (Altare console app health / deploy status).
 - [ ] Logs show no repeated `supervisord` restarts or `[config]` errors.
+
+### Fix 2026-12-22: same-origin guard behind Altare (`sha-9a2fe816f7eb8844446e243b9bc75277ab242335`)
+
+- **Symptom:** browser searches on the live YouTube host failed with the toast
+  `Origin không hợp lệ.` (403 `origin_denied`).
+- **Root cause:** Altare terminates HTTPS and sends the internal origin host in
+  `Host` with `X-Forwarded-Proto: http`, keeping the public hostname only in
+  `X-Forwarded-Host`. The app compared the browser's public HTTPS `Origin`
+  (`https://yt-niche.go.altare.global`) against `http://<internal-host>`. The
+  YouTube Caddy route also forwarded those headers unchanged.
+- **Fix:** Caddy now rewrites `Host` and `X-Forwarded-Host` to the incoming
+  forwarded hostname and sets `X-Forwarded-Proto: https` for forwarded YouTube
+  requests (same as FreeLLMAPI); direct local requests are unchanged. The app's
+  same-origin middleware accepts an `Origin` matching the scheme plus either
+  `Host` or any `X-Forwarded-Host` value (first hop list is handled). Unit test
+  `test_origin_check_accepts_forwarded_public_origin` covers allowed forwarded
+  origins and still rejects `https://evil.example`.
+- **Deployed:** GitHub Actions run `50923963684` succeeded; pinned deploy
+  `sha-9a2fe816f7eb8844446e243b9bc75277ab242335` went live at
+  `2026-12-21T23:23:46Z`. Startup logs show key reuse, `data ownership: app`,
+  all three supervisord programs `RUNNING`, and no errors.
+- **Live verification:** `POST /api/does-not-exist` with the public `Origin`
+  returned 405 (guard passed) while `https://evil.example` stayed 403; a real
+  Chromium run on `#trend` searching `python` passed 8/8 (POST
+  `/api/keyword/search` 200, job done, 64 table rows, no toast, no console/HTTP
+  errors). Basic smoke re-passed 18/18; versioned assets still 19/19 and match
+  local bytes (`?v=f61da26e6472`). The Playwright search left its channels in
+  the in-memory session only; the app DB just gained the usual keyword-history
+  entry (`python`), and no saved session or watchlist entry was created.
 
 ### Verification record (2026-12-21, image `sha-65077683f6dc7170b64dc9668cd8af9e881ce272`)
 

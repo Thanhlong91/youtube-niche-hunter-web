@@ -5,7 +5,7 @@
 > YouTube is at <https://yt-niche.go.altare.global>; FreeLLMAPI is at
 > <https://yt-niche-llm.go.altare.global> with OpenAI-compatible `/v1`.
 > The app runs in Prague (`cz-prg`), image tag
-> `sha-65077683f6dc7170b64dc9668cd8af9e881ce272`, with data folder `/data`.
+> `sha-9a2fe816f7eb8844446e243b9bc75277ab242335`, with data folder `/data`.
 > See `docs/COMBINED_DOCKER_DEPLOY.md` for the final architecture, variables,
 > custom provider setup, smoke tests and rollback. The section below documents
 > the previous direct Python server for rollback context.

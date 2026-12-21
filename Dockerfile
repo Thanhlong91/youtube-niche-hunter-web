@@ -81,6 +81,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
+# Internet-facing services run as this unprivileged user (supervisord user=).
+# The entrypoint starts as root only long enough to repair /data ownership and
+# generate the encryption key, then hands off to supervisord.
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app
+
 # Node binary from the same Debian bookworm generation as the build stage, so
 # the compiled better-sqlite3 native module loads against the matching glibc.
 COPY --from=freellmapi-build /usr/local/bin/node /usr/local/bin/node

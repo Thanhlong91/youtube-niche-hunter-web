@@ -103,25 +103,40 @@ process. Each service keeps its own persistent folder under `/data`.
 | `freellmapi` | `/usr/local/bin/node server/dist/index.js` | `127.0.0.1:3001` | `NODE_ENV=production`, `PORT=3001`, `HOST=127.0.0.1`, `FREEAPI_DB_PATH=/data/freellmapi/freeapi.db`, `TRUST_PROXY=1`, `FREELLMAPI_INSTALL_METHOD=docker`, `ENCRYPTION_KEY` |
 
 - `supervisord` runs with `nodaemon=true`, `autorestart=true`,
-  `stopasgroup/killasgroup=true`; container default user stays root (needed to
-  chown `/data` on first boot; Altare runs the container user as-is).
-- `entrypoint.sh`: create `/data/{youtube,freellmapi,tmp}`; if
-  `ENCRYPTION_KEY` is empty, read `/data/freellmapi/encryption.key` or generate
-  a 64-hex key there (`chmod 600`) and export it. Then exec `supervisord`.
-  A stable key in `/data` keeps stored provider keys decryptable across image
-  updates and restarts.
+  `stopasgroup/killasgroup=true`. The container entrypoint starts as root only
+  to repair `/data` ownership and create the encryption key; all three programs
+  run as the unprivileged `app` user (`user=app`, uid 10001). A non-root
+  container start strips the `user=` lines and runs as the current user.
+- `entrypoint.sh`: create `/data/{youtube,freellmapi,tmp,caddy}`; if
+  `ENCRYPTION_KEY` is empty, read `/data/freellmapi/.encryption-key` or
+  generate a 64-hex key there (`chmod 600`) and export it, then chown `/data`
+  to `app` and exec `supervisord`. A stable key in `/data` keeps stored
+  provider keys decryptable across image updates and restarts.
 
 ### 3.3 Caddy routing
 
-Caddyfile uses `{$PORT}` and `{$LLM_HOST}` env substitution:
+Caddyfile uses `{$PORT}`, `{$LLM_HOST}` and `{$LLM_HOST_ALT}` env substitution.
+As built, it matches both the public hostname in `X-Forwarded-Host` (Altare's
+edge replaces `Host` with an internal origin host) and a direct `Host` (local
+compose):
 
 ```
 {
     admin off
+    auto_https off
 }
-:{$PORT} {
-    @llm host {$LLM_HOST}
-    handle @llm {
+:{$PORT:8080} {
+    @freellmapi_forwarded header X-Forwarded-Host {$LLM_HOST:llm.invalid}
+    @freellmapi_direct host {$LLM_HOST:llm.invalid}
+    handle @freellmapi_forwarded {
+        reverse_proxy 127.0.0.1:3001 {
+            flush_interval -1
+            header_up Host {$LLM_HOST:llm.invalid}
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Host {$LLM_HOST:llm.invalid}
+        }
+    }
+    handle @freellmapi_direct {
         reverse_proxy 127.0.0.1:3001 { flush_interval -1 }
     }
     handle {
@@ -130,9 +145,13 @@ Caddyfile uses `{$PORT}` and `{$LLM_HOST}` env substitution:
 }
 ```
 
-- `Host: $LLM_HOST` → FreeLLMAPI (dashboard `/`, admin API `/api/*`, OpenAI
-  `/v1/*`). Everything else → YouTube app. `Host` header is preserved upstream
-  (FreeLLMAPI's `ALLOWED_HOSTS` can pin `$LLM_HOST`).
+- `X-Forwarded-Host: $LLM_HOST` (or `$LLM_HOST_ALT`) or direct `Host:
+  $LLM_HOST` → FreeLLMAPI (dashboard `/`, admin API `/api/*`, OpenAI `/v1/*`).
+  Everything else → YouTube app.
+- Forwarded FreeLLMAPI requests get `Host` rewritten to the public hostname
+  and `X-Forwarded-Proto: https`, so secure-context headers, Secure cookies,
+  OIDC redirect origins and `ALLOWED_HOSTS=$LLM_HOST,$LLM_HOST_ALT` all see the
+  real public HTTPS origin.
 - `flush_interval -1` keeps SSE (YouTube job progress) and streamed downloads /
   LLM streaming responses unbuffered.
 - Hostnames planned (Altare `go.altare.global` subdomains, both pointing to the
@@ -154,7 +173,8 @@ Caddyfile uses `{$PORT}` and `{$LLM_HOST}` env substitution:
 ```
 /data/
   youtube/      channels.db, uploads/, sat_cache/, artifacts/, downloads/ (disposable)
-  freellmapi/   freeapi.db (+ -wal/-shm), encryption.key, optional config/backups
+  freellmapi/   freeapi.db (+ -wal/-shm), .encryption-key, optional config/backups
+  caddy/        Caddy XDG config/data dirs
   tmp/
 ```
 
@@ -184,9 +204,12 @@ Caddyfile uses `{$PORT}` and `{$LLM_HOST}` env substitution:
   headers per endpoint, no video models, "auto" is bandit-scored (sticky 30 min)
   rather than strict round-robin; fixed order via `priority` strategy or named
   chain.
-- Other env: `ALLOWED_HOSTS=$LLM_HOST` (optional hardening once host is final);
-  `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS` left unset so a future local endpoint
-  can be added; revisit if dashboard is exposed to untrusted users.
+- Other env: `ALLOWED_HOSTS=$LLM_HOST` (plus `,$LLM_HOST_ALT` if used) is an
+  optional hardening now that Caddy rewrites `Host` to the public hostname;
+  FreeLLMAPI's built-in loopback defaults still allow the YouTube app's
+  `127.0.0.1:3001` calls. As deployed,
+  `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` blocks custom provider URLs that
+  target private/loopback ranges.
 
 ### 3.6 Resources
 

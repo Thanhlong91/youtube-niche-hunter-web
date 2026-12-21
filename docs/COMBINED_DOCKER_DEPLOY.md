@@ -15,11 +15,15 @@ Live URLs:
 
 One image (`Dockerfile`) runs three processes under `supervisord`:
 
-| Process | Listens on | Publicly reachable? |
-| --- | --- | --- |
-| Caddy reverse proxy | `$PORT` (default `8080`) | Yes, the only Altare app port |
-| YouTube Niche Hunter (`web.server:app`, FastAPI + static SPA) | `127.0.0.1:8501` | Only through Caddy |
-| FreeLLMAPI `v0.16.80` (unmodified upstream build) | `127.0.0.1:3001` | Only through Caddy |
+| Process | Runs as | Listens on | Publicly reachable? |
+| --- | --- | --- | --- |
+| Caddy reverse proxy | `app` (uid 10001) | `$PORT` (default `8080`) | Yes, the only Altare app port |
+| YouTube Niche Hunter (`web.server:app`, FastAPI + static SPA) | `app` | `127.0.0.1:8501` | Only through Caddy |
+| FreeLLMAPI `v0.16.80` (unmodified upstream build) | `app` | `127.0.0.1:3001` | Only through Caddy |
+
+The entrypoint starts as root only long enough to generate/read the encryption
+key and chown `/data` to `app`; supervisord then drops privileges with
+`user=app` for all three programs.
 
 Caddy picks the backend from the public hostname. Altare's edge replaces
 `Host` with its internal origin address and preserves the public name in
@@ -27,7 +31,10 @@ Caddy picks the backend from the public hostname. Altare's edge replaces
 `Host` so production and local compose use the same routing rules:
 
 - `$LLM_HOST` or `$LLM_HOST_ALT` -> FreeLLMAPI (dashboard `/`, admin API `/api/*`,
-  OpenAI-compatible API `/v1/*`, `/v1beta/*`).
+  OpenAI-compatible API `/v1/*`, `/v1beta/*`). For Altare-forwarded requests
+  Caddy also rewrites `Host` to the public hostname and sets
+  `X-Forwarded-Proto: https`, so FreeLLMAPI sees the real HTTPS public origin
+  (secure-context headers, Secure cookies, OIDC redirects, Host allow-list).
 - Anything else -> YouTube Niche Hunter (SPA, `/api/*`, `/health`, SSE jobs,
   video downloader).
 
@@ -42,10 +49,10 @@ modified. Custom OpenAI-compatible providers use FreeLLMAPI's built-in
 | --- | --- |
 | `Dockerfile` | Multi-stage image: Node 24 builds FreeLLMAPI from the pinned tag `v0.16.80` (commit `0e1bfea…`) and prunes production deps; Python 3.12 runtime adds the YouTube app, Node binary, Caddy and supervisor. |
 | `.dockerignore` | Keeps data, caches, `.env`, tests, docs and old deploy folders out of the build context. |
-| `deploy/combined/entrypoint.sh` | Creates `/data` subfolders, generates/loads the FreeLLMAPI encryption key, normalises `LLM_HOST`/`LLM_HOST_ALT`, exports env, starts `supervisord`. |
-| `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`). |
-| `deploy/combined/Caddyfile` | Host routing, unbuffered SSE, forwards `X-Forwarded-Proto` to FreeLLMAPI. |
-| `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` through Caddy, including Host routing. |
+| `deploy/combined/entrypoint.sh` | Creates `/data` subfolders, generates/loads the FreeLLMAPI encryption key, normalises `LLM_HOST`/`LLM_HOST_ALT`, chowns `/data` to `app`, exports env, starts `supervisord`. |
+| `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`) as the unprivileged `app` user. |
+| `deploy/combined/Caddyfile` | Host/forwarded-host routing, unbuffered SSE, rewrites `Host` + `X-Forwarded-Proto: https` for Altare-forwarded FreeLLMAPI requests. |
+| `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` both directly and through Altare's `Host` + `X-Forwarded-Host` path, including `LLM_HOST_ALT` when set. |
 | `deploy/combined/freellmapi.config.example.json` | Example `FREEAPI_CONFIG_JSON` with admin, two custom OpenAI-compatible providers and routing. |
 | `deploy/combined/docker-compose.yml` | Local test only. |
 | `.github/workflows/publish-image.yml` | Builds and pushes `linux/amd64` to GHCR on `main`, tags `v*`, or manual dispatch. |
@@ -64,7 +71,7 @@ variables together are limited to 200 entries / 32 KB.
 | `ENCRYPTION_KEY` | auto-generated | 64 hex characters. If unset, the entrypoint creates `/data/freellmapi/.encryption-key` on first boot and reuses it. If you set it, set it **before** first boot and keep it; changing it makes stored provider keys unreadable. |
 | `FREEAPI_CONFIG_JSON` | unset | Declarative FreeLLMAPI startup config (see below). Recommended on Altare because Docker Apps have no file upload API for `/data`. |
 | `FREEAPI_CONFIG_PATH` | unset | Alternative config file path (useful locally with a mounted volume). |
-| `ALLOWED_HOSTS` | unset (guard off) | Optional comma-separated Host allow-list for FreeLLMAPI; set to `$LLM_HOST` (+ `,$LLM_HOST_ALT`) to reject other Host headers. |
+| `ALLOWED_HOSTS` | unset (guard off) | Optional comma-separated Host allow-list for FreeLLMAPI; set to `$LLM_HOST` (+ `,$LLM_HOST_ALT` if used) to reject other Host headers. Caddy rewrites the upstream `Host` to the public hostname for Altare-forwarded requests, and FreeLLMAPI still allows its built-in loopback hosts (`127.0.0.1`, `localhost`) used by the YouTube app's internal calls. |
 | `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS` | unset | Optional `true` to block custom provider URLs pointing at private/loopback networks. |
 | `TRUST_PROXY` | `1` | Set by the entrypoint; Caddy is the single local proxy hop. |
 | `PORT` | `8080` | Must match the Altare app port and the Caddy listen port. Leave both at `8080` unless you change them together. |
@@ -98,17 +105,20 @@ Quick API checks:
 - `docker compose restart`, then confirm `/data/freellmapi/.encryption-key`
   and the DB persisted (provider keys remain decryptable).
 
-This workspace had no Docker engine when the files were prepared, so the image
-build and compose test above still need to be run once (locally or by the
-GitHub Actions build) before cutover.
+The image is built on every push to `main` by GitHub Actions
+(`.github/workflows/publish-image.yml`), which is the authoritative
+`linux/amd64` build; the local compose test above is optional (no Docker engine
+on the dev machine). The deployed image has passed the build and runtime
+self-checks; run compose locally only if you change container wiring.
 
 ## 2. Publish the image
 
-1. Push this project to a GitHub repository (the folder is not a git repo yet)
-   on `main`, or run the **Publish combined image** workflow manually.
+1. The repository is <https://github.com/Thanhlong91/youtube-niche-hunter-web>
+   (`main`). Pushing to `main` triggers the workflow; it can also be run
+   manually with `gh workflow run publish-image.yml`.
 2. The workflow builds `linux/amd64` and pushes:
-   - `ghcr.io/<owner>/<repo>:latest`
-   - `ghcr.io/<owner>/<repo>:sha-<commit>`
+   - `ghcr.io/thanhlong91/youtube-niche-hunter-web:latest`
+   - `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-<commit>`
    Image names are lowercased automatically.
 3. Make the GHCR package pullable by Altare: either set the package visibility to
    **public** (GitHub → Packages → package → Settings), or keep it private and
@@ -136,7 +146,7 @@ Always Free has one app slot, so the old direct Python server
 | Port | `8080` (the port the image exposes) |
 | Data folder | `/data` (must be set in Settings → Image; there is no CLI flag) |
 | Variables | `LLM_HOST`, optional `LLM_HOST_ALT`, `FREEAPI_CONFIG_JSON`, optional `ENCRYPTION_KEY`, `ALLOWED_HOSTS` |
-| Region | closest to you, e.g. Singapore if listed |
+| Region | closest to you, e.g. `cz-prg` (Prague) or another nearby location |
 | Size | at least 1024 MB / 100% CPU (defaults); 2048 MB is safer for concurrent yt-dlp + Node + FastAPI |
 | Update automatically | on only if you deploy `:latest` |
 
@@ -179,8 +189,10 @@ curl -s -o /dev/null -w "%{http_code}\n" https://<youtube-host>/api/ping   # 404
 curl -s https://<youtube-host>/health    # {"status":"ok"} (no timestamp)
 ```
 
-The container `HEALTHCHECK` performs the same two checks locally every 30 s
-against `127.0.0.1:$PORT` with the configured Host names. If the second check
+The container `HEALTHCHECK` performs the same checks locally every 30 s
+against `127.0.0.1:$PORT`: YouTube `/health` directly and with Altare's
+`Host` + `X-Forwarded-Host` shape, and FreeLLMAPI `/api/ping` both by direct
+`Host` and via `X-Forwarded-Host` (plus `LLM_HOST_ALT` when set). If routing
 fails while the dashboard works on loopback logs, inspect Caddy's
 `X-Forwarded-Host` value and add a user-owned domain name via CNAME if needed
 (still delivered to the same app port). Path-based routing is intentionally not
@@ -286,7 +298,12 @@ makes Altare restart the previous image automatically.
 YouTube host (`https://<name>.go.altare.global`):
 
 - [ ] `/health` -> `{"status":"ok"}`.
-- [ ] Page loads the 8-tab layout including `🎬 Tải Video`.
+- [ ] `/` loads the workspace homepage: header with brand + `🏠 Trang chủ` +
+      live session status, six tool cards, featured `🎬 Tải Video`, live stats
+      and recent-work list; all 8 views (including the downloader) are reachable
+      from the home cards/buttons and hash URLs.
+- [ ] `/api/dashboard` returns `sessions`, `outlier_scans`, `blacklist`,
+      `recent_sessions` and `recent_outlier_scans`.
 - [ ] `/api/bootstrap` includes `download.ffmpeg_available: true`.
 - [ ] One small Keyword Search streams progress/logs over SSE and merges results.
 - [ ] Downloader probe works (non-YouTube source or cookie flow as before) and temp files are cleaned up.
@@ -316,14 +333,19 @@ Persistence/ops:
   request-only Gemini key still applies. Never add FreeLLMAPI's key to it.
 - FreeLLMAPI's admin password, unified key and provider keys live in `/data`
   (SQLite, encrypted with `ENCRYPTION_KEY`) or Altare encrypted variables.
-  Protect the FreeLLMAPI hostname; optionally restrict it in Altare DNS firewall
-  or set `ALLOWED_HOSTS` so an unexpected Host header cannot reach it.
+  `/data/freellmapi` is mode 700 and `.encryption-key` mode 600. Protect the
+  FreeLLMAPI hostname; optionally restrict it in Altare DNS firewall or set
+  `ALLOWED_HOSTS` so an unexpected Host header cannot reach it.
+- All three services run as the unprivileged `app` user (uid 10001); only the
+  short-lived entrypoint runs as root to chown `/data` and generate the key.
 - `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` prevents a custom provider URL from
   targeting loopback/private ranges inside the container.
-- Caddy matches Altare's `X-Forwarded-Host` for service routing and passes
-  `X-Forwarded-Proto` through to FreeLLMAPI so its
-  secure-context headers behave on HTTPS; in local HTTP compose the header is
-  absent and FreeLLMAPI treats the request as plain HTTP.
+- Caddy matches Altare's `X-Forwarded-Host` for service routing and, for
+  forwarded FreeLLMAPI requests, rewrites `Host` to the public hostname and sets
+  `X-Forwarded-Proto: https`. FreeLLMAPI therefore emits its secure-context
+  headers and marks OIDC cookies `Secure` on the public HTTPS origin. In local
+  HTTP compose (direct `Host` match) the headers are left as received and
+  FreeLLMAPI treats the request as plain HTTP.
 
 ## 8. Updating and troubleshooting
 

@@ -15,6 +15,7 @@ data/artifacts/*
 outputs/
 *.log
 *.zip
+!deploy/rollback-2026-12-20/rollback-streamlit-snapshot.zip
 data/downloads/
 data/uploads/
 data/artifacts/

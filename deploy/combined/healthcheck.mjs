@@ -1,8 +1,12 @@
 // Container healthcheck: verifies Caddy is up and both services answer through
-// the public port (Host-based routing included). Run by Docker HEALTHCHECK.
+// the public port. Exercises the production Altare path (internal Host +
+// public X-Forwarded-Host) and the direct-Host path used by local compose.
 import http from 'node:http';
 
 const port = Number(process.env.PORT || 8080);
+
+const DEFAULT_LLM_HOST = 'llm.invalid';
+const DEFAULT_LLM_HOST_ALT = 'llm-alt.invalid';
 
 // Mirror normalize_host() in entrypoint.sh. Docker runs HEALTHCHECK with the
 // container's configured env (not the entrypoint's normalised exports), so
@@ -18,9 +22,11 @@ function normalizeHost(value) {
     .replace(/\.$/, '');
 }
 
-const llmHost = normalizeHost(process.env.LLM_HOST) || 'llm.invalid';
+const llmHost = normalizeHost(process.env.LLM_HOST) || DEFAULT_LLM_HOST;
+const llmHostAltRaw = normalizeHost(process.env.LLM_HOST_ALT);
+const llmHostAlt = llmHostAltRaw && llmHostAltRaw !== llmHost ? llmHostAltRaw : '';
 
-function check(path, host) {
+function check(path, headers) {
   return new Promise((resolve) => {
     const req = http.request(
       {
@@ -28,7 +34,7 @@ function check(path, host) {
         port,
         path,
         method: 'GET',
-        headers: { Host: host },
+        headers,
         timeout: 4000,
       },
       (res) => {
@@ -46,9 +52,10 @@ function check(path, host) {
   });
 }
 
-function okStatus(body) {
+function okStatus(res) {
+  if (res.status !== 200) return null;
   try {
-    const data = JSON.parse(body);
+    const data = JSON.parse(res.body);
     return data && data.status === 'ok' ? data : null;
   } catch {
     return null;
@@ -56,16 +63,59 @@ function okStatus(body) {
 }
 
 // YouTube's /health is {"status":"ok"}; FreeLLMAPI's /api/ping additionally
-// carries a timestamp. Checking both identities catches a Host-routing mix-up.
-const youtube = await check('/health', 'healthcheck.invalid');
-const freellmapi = await check('/api/ping', llmHost);
-const youtubeOk = youtube.status === 200 && okStatus(youtube.body) !== null;
-const freellmapiData = freellmapi.status === 200 ? okStatus(freellmapi.body) : null;
-const freellmapiOk = freellmapiData !== null && typeof freellmapiData.timestamp === 'string';
+// carries a timestamp. Checking both identities catches a routing mix-up.
+function youtubeOk(res) {
+  return okStatus(res) !== null;
+}
 
-if (!youtubeOk || !freellmapiOk) {
+function freellmapiOk(res) {
+  const data = okStatus(res);
+  return data !== null && typeof data.timestamp === 'string';
+}
+
+// Altare's edge replaces Host with an internal origin host and puts the public
+// hostname in X-Forwarded-Host.
+const checks = [
+  ['youtube/direct', '/health', { Host: 'healthcheck.invalid' }, youtubeOk],
+  [
+    'youtube/forwarded',
+    '/health',
+    { Host: 'origin.internal', 'X-Forwarded-Host': 'healthcheck.invalid' },
+    youtubeOk,
+  ],
+  ['freellmapi/direct', '/api/ping', { Host: llmHost }, freellmapiOk],
+  [
+    'freellmapi/forwarded',
+    '/api/ping',
+    { Host: 'origin.internal', 'X-Forwarded-Host': llmHost, 'X-Forwarded-Proto': 'https' },
+    freellmapiOk,
+  ],
+];
+
+if (llmHostAlt) {
+  checks.push(
+    ['freellmapi-alt/direct', '/api/ping', { Host: llmHostAlt }, freellmapiOk],
+    [
+      'freellmapi-alt/forwarded',
+      '/api/ping',
+      { Host: 'origin.internal', 'X-Forwarded-Host': llmHostAlt, 'X-Forwarded-Proto': 'https' },
+      freellmapiOk,
+    ],
+  );
+}
+
+const results = await Promise.all(
+  checks.map(async ([name, path, headers, validate]) => {
+    const res = await check(path, headers);
+    return { name, status: res.status, ok: validate(res) };
+  }),
+);
+
+const failed = results.filter((row) => !row.ok);
+if (failed.length > 0) {
   console.error(
-    `[healthcheck] youtube=${youtube.status}/${youtubeOk} freellmapi=${freellmapi.status}/${freellmapiOk}`,
+    '[healthcheck] ' +
+      results.map((row) => `${row.name}=${row.status}/${row.ok}`).join(' '),
   );
   process.exit(1);
 }

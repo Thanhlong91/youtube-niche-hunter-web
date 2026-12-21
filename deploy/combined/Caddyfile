@@ -4,7 +4,8 @@
 }
 
 # One public port for both services. Altare terminates HTTPS at its edge and
-# forwards the original Host header; Caddy never obtains certificates itself.
+# sends the public hostname in X-Forwarded-Host (its own Host is an internal
+# origin host); Caddy never obtains certificates itself.
 :{$PORT:8080} {
 	log {
 		output stderr
@@ -23,16 +24,20 @@
 		reverse_proxy 127.0.0.1:3001 {
 			# Stream SSE tokens and long responses without buffering.
 			flush_interval -1
-			# Keep the client-facing scheme Altare's edge reports, so FreeLLMAPI
-			# knows the browser is on HTTPS. Absent at the edge (e.g. local HTTP
-			# compose) the value stays empty and FreeLLMAPI treats it as plain HTTP.
-			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+			# Altare terminates HTTPS: present FreeLLMAPI its public hostname and
+			# HTTPS scheme so OIDC redirects, Secure cookies, secure-context headers
+			# and ALLOWED_HOSTS all see the real public origin.
+			header_up Host {$LLM_HOST:llm.invalid}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {$LLM_HOST:llm.invalid}
 		}
 	}
 	handle @freellmapi_forwarded_alt {
 		reverse_proxy 127.0.0.1:3001 {
 			flush_interval -1
-			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+			header_up Host {$LLM_HOST_ALT:llm-alt.invalid}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {$LLM_HOST_ALT:llm-alt.invalid}
 		}
 	}
 	handle @freellmapi_direct {

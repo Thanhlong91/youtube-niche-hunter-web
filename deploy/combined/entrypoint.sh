@@ -11,8 +11,10 @@ LLM_DATA="$DATA_ROOT/freellmapi"
 LLM_DB="${FREEAPI_DB_PATH:-$LLM_DATA/freeapi.db}"
 LLM_KEY_FILE="$LLM_DATA/.encryption-key"
 TMP_ROOT="${TMPDIR:-$DATA_ROOT/tmp}"
+CADDY_DATA="$DATA_ROOT/caddy"
+APP_USER="${APP_USER:-app}"
 
-mkdir -p "$YOUTUBE_DATA" "$LLM_DATA" "$TMP_ROOT" "$(dirname "$LLM_DB")"
+mkdir -p "$YOUTUBE_DATA" "$LLM_DATA" "$TMP_ROOT" "$(dirname "$LLM_DB")" "$CADDY_DATA/config" "$CADDY_DATA/data"
 chmod 700 "$LLM_DATA" 2>/dev/null || true
 
 export PORT="${PORT:-8080}"
@@ -84,4 +86,32 @@ if [ "$LLM_HOST" = "llm.invalid" ]; then
     log "WARNING: LLM_HOST is not set; only the YouTube app is reachable until it is configured"
 fi
 
-exec /usr/local/bin/supervisord -n -c /etc/supervisor/supervisord.conf
+# ---------------------------------------------------------------------------
+# Drop privileges. All three services run as the unprivileged $APP_USER
+# (supervisord user=). A mounted /data volume may be root-owned, so repair its
+# ownership here while we are still root; covers any data dirs outside it too.
+# ---------------------------------------------------------------------------
+if [ "$(id -u)" = "0" ]; then
+    chown -R "$APP_USER:$APP_USER" "$DATA_ROOT"
+    for dir in "$YOUTUBE_DATA" "$LLM_DATA" "$TMP_ROOT" "$(dirname "$LLM_DB")"; do
+        case "$dir" in
+            "$DATA_ROOT"/*) ;;
+            *)
+                mkdir -p "$dir"
+                chown -R "$APP_USER:$APP_USER" "$dir"
+                ;;
+        esac
+    done
+    chmod 700 "$LLM_DATA" 2>/dev/null || true
+    [ ! -f "$LLM_KEY_FILE" ] || chmod 600 "$LLM_KEY_FILE" 2>/dev/null || true
+    log "data ownership: $APP_USER; starting supervisord"
+    SUP_CONF=/etc/supervisor/supervisord.conf
+else
+    # Non-root start (e.g. docker run --user): supervisord cannot setuid, so
+    # strip the user= directives and run all services as the current user.
+    log "WARNING: entrypoint is not root (uid $(id -u)); services will run as the current user"
+    SUP_CONF="$TMP_ROOT/supervisord.conf"
+    sed '/^user=app$/d' /etc/supervisor/supervisord.conf > "$SUP_CONF"
+fi
+
+exec /usr/local/bin/supervisord -n -c "$SUP_CONF"

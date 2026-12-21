@@ -8,7 +8,7 @@ Live URLs:
 
 - YouTube Niche Hunter: <https://yt-niche.go.altare.global>
 - FreeLLMAPI dashboard/API: <https://yt-niche-llm.go.altare.global>
-- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-886fd078ced9cb451f2eb54f616fe6607b9dfac0`
+- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-65077683f6dc7170b64dc9668cd8af9e881ce272`
 - Altare location: `cz-prg` (Prague); data folder: `/data`
 
 ## What this image contains
@@ -351,6 +351,55 @@ Persistence/ops:
       decrypt, YouTube watchlist/cache survive, and `.encryption-key` is mode 600.
 - [ ] Container health status is healthy (Altare console app health / deploy status).
 - [ ] Logs show no repeated `supervisord` restarts or `[config]` errors.
+
+### Verification record (2026-12-21, image `sha-65077683f6dc7170b64dc9668cd8af9e881ce272`)
+
+- Image built by GitHub Actions `publish-image.yml` run `50828047361`, then
+  deployed pinned with `altr docker set yt-niche --image ...:sha-6507768...`.
+  `altr docker redeploy yt-niche` on the same tag at `2026-12-21T15:08:02Z`
+  completed with app/deploy status `live` (used for the persistence check).
+- Frontend assets: `/` serves `theme.css` / `app.js?v=f61da26e6472`; 19/19
+  versioned assets return 200 and match the local build bytes; live Chromium
+  homepage check 22/22 (6 tool cards, featured downloader, 3 stats, mobile
+  390x844, no horizontal overflow, zero console/page/network errors).
+- YouTube host: `/health` 200; `/api/bootstrap` has
+  `download.ffmpeg_available: true`; `/api/dashboard` exposes `sessions`,
+  `outlier_scans`, `blacklist`, `recent_sessions`, `recent_outlier_scans`;
+  `/api/ping` and `/v1/models` return 404.
+- Keyword Search: `/api/events` streamed `hello` + 5 `status` + 10 `log`
+  events; job finished `done` with 100 videos merged into 52 channels in the
+  session. A second run saved a 61-channel session and passed the same flow.
+- Downloader: YouTube probe (`jNQXAC9IVRw`) returned 200; a 144p download
+  completed (506,017 bytes), `/api/download/{id}/file` streamed exactly
+  506,017 bytes, then the job was released (`GET /api/download/{id}` 404 and
+  `/api/session.download` null; `release()` removes the job temp directory).
+  Direct non-YouTube MP4 probe candidates failed upstream (403 or unknown
+  duration), so YouTube was the verified path. No cleanup-failure warning in
+  logs.
+- FreeLLMAPI host: `/api/ping` 200; dashboard loads with secure-context headers;
+  `/v1/models` rejects missing/wrong key (401) and returns 354 models with the
+  unified key; `POST /v1/chat/completions` with `model: "auto"` returned 200
+  (`Qwen3.5-397B-A17B`, 33 tokens). Admin login works; `/api/keys/providers`
+  lists 112 catalog providers (7 keyless ones configured, 105 unconfigured, no
+  custom provider left configured).
+- Persistence across the 15:08 redeploy: logs show
+  `using FreeLLMAPI encryption key from /data/freellmapi/.encryption-key` (not
+  regenerated) and `data ownership: app; starting supervisord`; a saved YouTube
+  session (61 channels) and a watchlist entry survived, then were deleted; a
+  temporary custom provider (`https://api.openai.com/v1`, dummy key,
+  `gpt-4o-mini`, id 8) added before the redeploy survived, its stored key
+  decrypted via `/api/keys/8/reveal` (matched the dummy key), and it was then
+  deleted (keys back to 7, custom 0, models back to 354). Dashboard counts
+  returned to `sessions: 0, outlier_scans: 0, blacklist: 0`.
+- Ops/logs: supervisord spawned `caddy`, `freellmapi`, `youtube` and all
+  entered `RUNNING`; FreeLLMAPI DB initialized at
+  `/data/freellmapi/freeapi.db`; only expected startup lines (`[config] admin:
+  a dashboard account already exists — entry ignored`, `[db] leaving
+  permissions ...`), no restart loop or `[config]` error.
+- Not directly observable from this environment: container `stat`/uid and
+  `.encryption-key` mode `600` (no `altr` exec command). The entrypoint logs
+  ownership, applies `chmod 700`/`chmod 600`, and `supervisord.conf` runs all
+  programs as `user=app`; FreeLLMAPI startup logs are consistent with that.
 
 ## 7. Security notes
 

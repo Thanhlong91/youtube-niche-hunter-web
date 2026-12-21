@@ -140,9 +140,10 @@ Caddyfile uses `{$PORT}` and `{$LLM_HOST}` env substitution:
   - YouTube: `youtube-niche-hunter.go.altare.global` (primary app address).
   - FreeLLMAPI: second Altare subdomain (e.g. `youtube-llm.go.altare.global`),
     added with `altr domains add <app> <name>` and stored in `LLM_HOST`.
-- **Assumption to verify before cutover**: one Docker App can hold two
-  `*.go.altare.global` domains (docs: an app can have up to 5 domains; Altare
-  subdomains can be added) and forwards the browser's `Host` header.
+- **Verified during cutover**: one Docker App holds two `*.go.altare.global`
+  domains. Altare replaces the origin `Host` with an internal address and
+  preserves the public hostname in `X-Forwarded-Host`; Caddy matches that
+  header and direct `Host` for local compose.
   - If the second Altare subdomain is rejected: use a user-owned domain with
     two subdomains (CNAME to the app) as the hostnames; or, last resort,
     single-host path routing (`/v1/*` + FreeLLMAPI admin paths) with dashboard

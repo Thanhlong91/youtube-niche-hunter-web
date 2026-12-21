@@ -11,15 +11,39 @@
 		format console
 	}
 
-	# FreeLLMAPI: dashboard + admin API (/api/*) + OpenAI-compatible API (/v1/*)
-	@freellmapi host {$LLM_HOST:llm.invalid} {$LLM_HOST_ALT:llm-alt.invalid}
-	handle @freellmapi {
+	# FreeLLMAPI: dashboard + admin API (/api/*) + OpenAI-compatible API (/v1/*).
+	# Altare's edge replaces Host with an internal origin host, while preserving
+	# the public hostname in X-Forwarded-Host. Match both forms so local Docker
+	# and the deployed Docker App use the same routing rules.
+	@freellmapi_forwarded header X-Forwarded-Host {$LLM_HOST:llm.invalid}
+	@freellmapi_forwarded_alt header X-Forwarded-Host {$LLM_HOST_ALT:llm-alt.invalid}
+	@freellmapi_direct host {$LLM_HOST:llm.invalid}
+	@freellmapi_direct_alt host {$LLM_HOST_ALT:llm-alt.invalid}
+	handle @freellmapi_forwarded {
 		reverse_proxy 127.0.0.1:3001 {
 			# Stream SSE tokens and long responses without buffering.
 			flush_interval -1
 			# Keep the client-facing scheme Altare's edge reports, so FreeLLMAPI
 			# knows the browser is on HTTPS. Absent at the edge (e.g. local HTTP
 			# compose) the value stays empty and FreeLLMAPI treats it as plain HTTP.
+			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+		}
+	}
+	handle @freellmapi_forwarded_alt {
+		reverse_proxy 127.0.0.1:3001 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+		}
+	}
+	handle @freellmapi_direct {
+		reverse_proxy 127.0.0.1:3001 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+		}
+	}
+	handle @freellmapi_direct_alt {
+		reverse_proxy 127.0.0.1:3001 {
+			flush_interval -1
 			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
 		}
 	}

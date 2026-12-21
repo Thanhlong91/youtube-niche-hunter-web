@@ -14,7 +14,10 @@ One image (`Dockerfile`) runs three processes under `supervisord`:
 | YouTube Niche Hunter (`web.server:app`, FastAPI + static SPA) | `127.0.0.1:8501` | Only through Caddy |
 | FreeLLMAPI `v0.16.80` (unmodified upstream build) | `127.0.0.1:3001` | Only through Caddy |
 
-Caddy picks the backend from the request's **Host header**:
+Caddy picks the backend from the public hostname. Altare's edge replaces
+`Host` with its internal origin address and preserves the public name in
+`X-Forwarded-Host`; Caddy matches that forwarded header and direct local
+`Host` so production and local compose use the same routing rules:
 
 - `$LLM_HOST` or `$LLM_HOST_ALT` -> FreeLLMAPI (dashboard `/`, admin API `/api/*`,
   OpenAI-compatible API `/v1/*`, `/v1beta/*`).
@@ -160,9 +163,8 @@ Put that hostname (no `https://`) in `LLM_HOST` and redeploy/restart. If you
 want a second alias for FreeLLMAPI, add it the same way and set `LLM_HOST_ALT`.
 A Docker App can hold several names (up to 5 domains).
 
-**Verify Host routing right after the first deploy** (it depends on Altare's
-edge forwarding the original Host header to the app port, which had not been
-confirmed empirically when this guide was written):
+**Verify hostname routing right after the first deploy** (the public hostname
+must be present in Altare's `X-Forwarded-Host` header):
 
 ```sh
 curl -s https://<llm-host>/api/ping      # {"status":"ok","timestamp":"..."}
@@ -172,9 +174,9 @@ curl -s https://<youtube-host>/health    # {"status":"ok"} (no timestamp)
 
 The container `HEALTHCHECK` performs the same two checks locally every 30 s
 against `127.0.0.1:$PORT` with the configured Host names. If the second check
-fails while the dashboard works on loopback logs, the edge is not forwarding the
-Host header: add a user-owned domain name via CNAME (still delivered to the same
-app port) and use that for `LLM_HOST`. Path-based routing is intentionally not
+fails while the dashboard works on loopback logs, inspect Caddy's
+`X-Forwarded-Host` value and add a user-owned domain name via CNAME if needed
+(still delivered to the same app port). Path-based routing is intentionally not
 used because both services own `/api/*`.
 
 ## 4. FreeLLMAPI first boot: admin, custom providers, unified key
@@ -311,7 +313,8 @@ Persistence/ops:
   or set `ALLOWED_HOSTS` so an unexpected Host header cannot reach it.
 - `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` prevents a custom provider URL from
   targeting loopback/private ranges inside the container.
-- Caddy passes Altare's `X-Forwarded-Proto` through to FreeLLMAPI so its
+- Caddy matches Altare's `X-Forwarded-Host` for service routing and passes
+  `X-Forwarded-Proto` through to FreeLLMAPI so its
   secure-context headers behave on HTTPS; in local HTTP compose the header is
   absent and FreeLLMAPI treats the request as plain HTTP.
 
@@ -328,10 +331,10 @@ Persistence/ops:
   reachable. Set `LLM_HOST` and restart.
 - **`ENCRYPTION_KEY must be 64 hex characters`:** the variable is malformed;
   unset it to use the generated key file or supply a valid 64-hex value.
-- **`/api/ping` on the LLM host returns 404 / YouTube page:** Host routing did
-  not match. Confirm the name is attached to the app, equals `LLM_HOST`
-  (lowercased), and that the edge forwards the original Host header; fall back
-  to an own-domain CNAME name as described in section 3.
+- **`/api/ping` on the LLM host returns 404 / YouTube page:** hostname routing
+  did not match. Confirm the name is attached to the app, equals `LLM_HOST`
+  (lowercased), and that Altare sends it in `X-Forwarded-Host`; fall back to an
+  own-domain CNAME name as described in section 3.
 - **Config JSON ignored at startup:** check logs for `[config]` warnings; if an
   admin already exists the `admin` block is skipped by design.
 - **YouTube bot-check on downloads:** unchanged from `docs/ALTARE_DEPLOY.md`;

@@ -78,6 +78,49 @@ class TestServerCore(unittest.TestCase):
         # static SPA mount (registered last) claims the path prefix.
         self.assertIn(allowed.status_code, (404, 405))
 
+    def test_origin_check_accepts_forwarded_public_origin(self):
+        # Altare terminates HTTPS and sends the internal origin host in Host,
+        # keeping the public hostname in X-Forwarded-Host. The browser's Origin
+        # is the public HTTPS URL, so the guard must compare against the
+        # forwarded host (first value) instead of the internal Host header.
+        session = requests.Session()
+        allowed = session.post(
+            f"{self.base}/api/does-not-exist",
+            headers={
+                "Origin": "https://yt-niche.example",
+                "X-Forwarded-Host": "yt-niche.example, edge.internal",
+                "X-Forwarded-Proto": "https",
+            },
+            timeout=5,
+        )
+        self.assertIn(allowed.status_code, (404, 405))
+
+        # Same when the proxy already rewrote Host to the public name but set
+        # X-Forwarded-Host to its internal hop: either authority may match.
+        allowed_host = session.post(
+            f"{self.base}/api/does-not-exist",
+            headers={
+                "Host": "yt-niche.example",
+                "Origin": "https://yt-niche.example",
+                "X-Forwarded-Host": "edge.internal",
+                "X-Forwarded-Proto": "https",
+            },
+            timeout=5,
+        )
+        self.assertIn(allowed_host.status_code, (404, 405))
+
+        denied = session.post(
+            f"{self.base}/api/does-not-exist",
+            headers={
+                "Origin": "https://evil.example",
+                "X-Forwarded-Host": "yt-niche.example",
+                "X-Forwarded-Proto": "https",
+            },
+            timeout=5,
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["error"]["code"], "origin_denied")
+
     def test_unknown_cookie_gets_fresh_id(self):
         # Review finding (Important #1): the server must re-issue a fresh id
         # instead of adopting an unknown-but-present cookie value.

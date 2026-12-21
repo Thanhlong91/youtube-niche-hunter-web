@@ -53,7 +53,19 @@
 		}
 	}
 
-	# YouTube Niche Hunter: SPA, /api/*, /health, SSE job progress, downloads
+	# YouTube Niche Hunter: SPA, /api/*, /health, SSE job progress, downloads.
+	# For Altare-forwarded requests, present the app its public hostname and
+	# HTTPS scheme (Altare reports its internal hop as http) so the same-origin
+	# guard accepts the browser's public Origin header.
+	@youtube_forwarded header X-Forwarded-Host *
+	handle @youtube_forwarded {
+		reverse_proxy 127.0.0.1:8501 {
+			flush_interval -1
+			header_up Host {http.request.header.X-Forwarded-Host}
+			header_up X-Forwarded-Host {http.request.header.X-Forwarded-Host}
+			header_up X-Forwarded-Proto https
+		}
+	}
 	handle {
 		reverse_proxy 127.0.0.1:8501 {
 			flush_interval -1

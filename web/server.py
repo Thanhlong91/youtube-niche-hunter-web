@@ -394,8 +394,25 @@ def create_app() -> FastAPI:
             origin = request.headers.get("origin")
             if origin:
                 scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
-                host = request.headers.get("host") or request.url.netloc
-                if origin.rstrip("/") != f"{scheme}://{host}".rstrip("/"):
+                # Altare's edge replaces Host with its internal origin host and
+                # keeps the public hostname in X-Forwarded-Host. Accept the
+                # browser's public Origin when it matches either the forwarded
+                # host or Host, so a proxy that rewrites one but not the other
+                # still works. Direct/local access keeps using Host.
+                hosts: list[str] = []
+                host_header = request.headers.get("host")
+                if host_header:
+                    hosts.append(host_header)
+                forwarded_host = request.headers.get("x-forwarded-host")
+                if forwarded_host:
+                    for item in forwarded_host.split(","):
+                        candidate = item.strip()
+                        if candidate and candidate not in hosts:
+                            hosts.append(candidate)
+                if not hosts:
+                    hosts.append(request.url.netloc)
+                expected = {f"{scheme}://{host}".rstrip("/") for host in hosts}
+                if origin.rstrip("/") not in expected:
                     return JSONResponse(
                         status_code=403,
                         content={"error": {"code": "origin_denied", "message": "Origin không hợp lệ."}},

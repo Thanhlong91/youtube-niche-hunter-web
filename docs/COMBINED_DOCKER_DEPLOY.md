@@ -36,7 +36,11 @@ Caddy picks the backend from the public hostname. Altare's edge replaces
   `X-Forwarded-Proto: https`, so FreeLLMAPI sees the real HTTPS public origin
   (secure-context headers, Secure cookies, OIDC redirects, Host allow-list).
 - Anything else -> YouTube Niche Hunter (SPA, `/api/*`, `/health`, SSE jobs,
-  video downloader).
+  video downloader). For Altare-forwarded requests Caddy rewrites `Host` and
+  `X-Forwarded-Host` to the public hostname and sets
+  `X-Forwarded-Proto: https`, so the app's same-origin guard accepts the
+  browser's public `Origin` and session cookies are marked `Secure`. Direct
+  local requests keep `Host` and the incoming scheme.
 
 Host-based routing avoids the `/api/*` collision between the two apps: both
 services keep their own paths unchanged and no FreeLLMAPI source code is
@@ -72,7 +76,7 @@ string manually or overwrite a previously cached plain asset URL in place.
 | `.dockerignore` | Keeps data, caches, `.env`, tests, docs and old deploy folders out of the build context. |
 | `deploy/combined/entrypoint.sh` | Creates `/data` subfolders, generates/loads the FreeLLMAPI encryption key, normalises `LLM_HOST`/`LLM_HOST_ALT`, chowns `/data` to `app`, exports env, starts `supervisord`. |
 | `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`) as the unprivileged `app` user. |
-| `deploy/combined/Caddyfile` | Host/forwarded-host routing, unbuffered SSE, rewrites `Host` + `X-Forwarded-Proto: https` for Altare-forwarded FreeLLMAPI requests. |
+| `deploy/combined/Caddyfile` | Host/forwarded-host routing, unbuffered SSE, rewrites `Host`/`X-Forwarded-Host` + `X-Forwarded-Proto: https` for Altare-forwarded requests (FreeLLMAPI and YouTube). |
 | `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` both directly and through Altare's `Host` + `X-Forwarded-Host` path, including `LLM_HOST_ALT` when set. |
 | `deploy/combined/version_frontend.py` | Build step: copies `frontend/` into the image with `?v=<content hash>` on HTML asset URLs and relative JS module imports so edge caches refresh on every frontend change. |
 | `deploy/combined/freellmapi.config.example.json` | Example `FREEAPI_CONFIG_JSON` with admin, two custom OpenAI-compatible providers and routing. |
@@ -331,6 +335,9 @@ YouTube host (`https://<name>.go.altare.global`):
       `recent_sessions` and `recent_outlier_scans`.
 - [ ] `/api/bootstrap` includes `download.ffmpeg_available: true`.
 - [ ] One small Keyword Search streams progress/logs over SSE and merges results.
+- [ ] A state-changing request carrying the browser's public `Origin` (for
+      example starting a scan from the UI) succeeds instead of 403
+      `origin_denied`.
 - [ ] Downloader probe works (non-YouTube source or cookie flow as before) and temp files are cleaned up.
 - [ ] `/api/ping` returns 404 (does not leak FreeLLMAPI) and `/v1/models` is not served.
 
@@ -414,12 +421,14 @@ Persistence/ops:
   short-lived entrypoint runs as root to chown `/data` and generate the key.
 - `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` prevents a custom provider URL from
   targeting loopback/private ranges inside the container.
-- Caddy matches Altare's `X-Forwarded-Host` for service routing and, for
-  forwarded FreeLLMAPI requests, rewrites `Host` to the public hostname and sets
-  `X-Forwarded-Proto: https`. FreeLLMAPI therefore emits its secure-context
-  headers and marks OIDC cookies `Secure` on the public HTTPS origin. In local
-  HTTP compose (direct `Host` match) the headers are left as received and
-  FreeLLMAPI treats the request as plain HTTP.
+- Caddy matches Altare's `X-Forwarded-Host` for service routing. For forwarded
+  requests to either service it rewrites `Host`/`X-Forwarded-Host` to the public
+  hostname and sets `X-Forwarded-Proto: https`. FreeLLMAPI therefore emits its
+  secure-context headers and marks OIDC cookies `Secure`; YouTube Niche Hunter's
+  same-origin guard accepts the browser's public `Origin` (it also accepts a
+  match against either `Host` or `X-Forwarded-Host`) and marks its session
+  cookie `Secure`. In local HTTP compose (direct `Host` match) headers are left
+  as received and both apps treat the request as plain HTTP.
 
 ## 8. Updating and troubleshooting
 
@@ -445,6 +454,12 @@ Persistence/ops:
   did not match. Confirm the name is attached to the app, equals `LLM_HOST`
   (lowercased), and that Altare sends it in `X-Forwarded-Host`; fall back to an
   own-domain CNAME name as described in section 3.
+- **`Origin không hợp lệ.` (403 `origin_denied`) on search/download/tool
+  actions:** the browser sent a public `Origin` that did not match the scheme +
+  host the app saw. Behind Altare, Caddy must forward the `X-Forwarded-Host`
+  path for YouTube requests with `header_up Host` + `header_up X-Forwarded-Host`
+  set to the forwarded host and `X-Forwarded-Proto https` (see
+  `deploy/combined/Caddyfile`). Do not disable the origin guard.
 - **Config JSON ignored at startup:** check logs for `[config]` warnings; if an
   admin already exists the `admin` block is skipped by design.
 - **YouTube bot-check on downloads:** unchanged from `docs/ALTARE_DEPLOY.md`;

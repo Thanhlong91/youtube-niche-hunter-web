@@ -159,6 +159,11 @@ compose):
   and `X-Forwarded-Proto: https`, so secure-context headers, Secure cookies,
   OIDC redirect origins and `ALLOWED_HOSTS=$LLM_HOST,$LLM_HOST_ALT` all see the
   real public HTTPS origin.
+- Forwarded YouTube requests likewise get `Host`/`X-Forwarded-Host` set to the
+  public hostname and `X-Forwarded-Proto: https`; the app's same-origin guard
+  accepts an `Origin` matching the scheme + either authority, so browser POSTs
+  (search, download, tools) pass behind Altare instead of returning 403
+  `origin_denied`, and its session cookie is marked `Secure`.
 - `flush_interval -1` keeps SSE (YouTube job progress) and streamed downloads /
   LLM streaming responses unbuffered.
 - Hostnames planned (Altare `go.altare.global` subdomains, both pointing to the

@@ -43,6 +43,27 @@ services keep their own paths unchanged and no FreeLLMAPI source code is
 modified. Custom OpenAI-compatible providers use FreeLLMAPI's built-in
 `customProviders` support, so they do not depend on catalog sync.
 
+### Frontend cache busting
+
+Altare's edge caches `.css`/`.js` by exact URL (24 hours without a query
+string, 4 hours with one), including across an image redeploy. If a deploy kept
+the old `/css/theme.css` or `/js/app.js` URL, the browser could pair new HTML
+with an old stylesheet or module graph.
+
+The Docker build therefore runs `deploy/combined/version_frontend.py` on a copy
+of `frontend/` and installs only the versioned copy. It computes one 12-hex
+SHA-256 prefix over all frontend source files and appends `?v=<version>` to:
+
+- local `href`/`src` asset URLs in HTML, and
+- every relative ES module import (`from`, bare `import`, dynamic `import()`)
+  in JavaScript.
+
+The version is global, so changing any frontend file changes every asset URL
+and refreshes the whole module graph at once. Source files in git remain
+unversioned for local development, and `tests/test_frontend_asset_versioning.py`
+checks that every reference is versioned and resolves. Never remove the query
+string manually or overwrite a previously cached plain asset URL in place.
+
 ## Files
 
 | File | Purpose |
@@ -53,6 +74,7 @@ modified. Custom OpenAI-compatible providers use FreeLLMAPI's built-in
 | `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`) as the unprivileged `app` user. |
 | `deploy/combined/Caddyfile` | Host/forwarded-host routing, unbuffered SSE, rewrites `Host` + `X-Forwarded-Proto: https` for Altare-forwarded FreeLLMAPI requests. |
 | `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` both directly and through Altare's `Host` + `X-Forwarded-Host` path, including `LLM_HOST_ALT` when set. |
+| `deploy/combined/version_frontend.py` | Build step: copies `frontend/` into the image with `?v=<content hash>` on HTML asset URLs and relative JS module imports so edge caches refresh on every frontend change. |
 | `deploy/combined/freellmapi.config.example.json` | Example `FREEAPI_CONFIG_JSON` with admin, two custom OpenAI-compatible providers and routing. |
 | `deploy/combined/docker-compose.yml` | Local test only. |
 | `.github/workflows/publish-image.yml` | Builds and pushes `linux/amd64` to GHCR on `main`, tags `v*`, or manual dispatch. |
@@ -298,6 +320,9 @@ makes Altare restart the previous image automatically.
 YouTube host (`https://<name>.go.altare.global`):
 
 - [ ] `/health` -> `{"status":"ok"}`.
+- [ ] `/` HTML references `/css/theme.css?v=<hash>` and `/js/app.js?v=<hash>`;
+      every `?v=` asset URL returns 200 and module imports keep the same
+      version, so no release mixes cached CSS/JS with new HTML.
 - [ ] `/` loads the workspace homepage: header with brand + `🏠 Trang chủ` +
       live session status, six tool cards, featured `🎬 Tải Video`, live stats
       and recent-work list; all 8 views (including the downloader) are reachable
@@ -351,7 +376,14 @@ Persistence/ops:
 
 - **Update the combined image:** change code, push to `main` (new `:sha` and
   `:latest`), then `altr docker redeploy <app>` or let the 15-minute auto-update
-  pull `:latest`.
+  pull `:latest`. For a pinned deploy use
+  `altr docker set <app> --image ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-<full-commit>`
+  and confirm via `altr docker info <app>` (avoid printing full JSON on shared
+  screens because it includes encrypted env values).
+- **UI looks stale or unstyled after a deploy:** confirm `/` serves the new
+  HTML and that `theme.css` / `app.js` URLs include `?v=<new hash>`. Altare
+  caches plain static URLs for 24 hours, so opening `/css/theme.css` without the
+  query string can show the previous release even though the app is updated.
 - **Update FreeLLMAPI:** bump `FREELLMAPI_REF` and `FREELLMAPI_COMMIT` build args
   in `Dockerfile`; the build fails if the tag no longer resolves to that commit.
 - **Changing port/variables/data folder restarts the app;** changing the image

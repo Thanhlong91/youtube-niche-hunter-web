@@ -136,7 +136,14 @@ COPY db ./db
 COPY scrapers ./scrapers
 COPY utils ./utils
 COPY web ./web
-COPY frontend ./frontend
+# Altare's edge caches CSS/JS by exact URL, so a deploy must use new URLs for
+# changed assets. Emit a copy of the static frontend whose HTML references and
+# relative ES module imports all carry ?v=<content hash> (source files stay
+# unversioned for local development).
+COPY deploy/combined/version_frontend.py /tmp/version_frontend.py
+COPY frontend /tmp/frontend-src
+RUN python /tmp/version_frontend.py /tmp/frontend-src /app/youtube/frontend \
+    && rm -rf /tmp/frontend-src /tmp/version_frontend.py
 
 # Container process configuration
 COPY deploy/combined/entrypoint.sh /usr/local/bin/entrypoint.sh

@@ -91,6 +91,13 @@ process. Each service keeps its own persistent folder under `/data`.
 - YouTube app: copy project tree (excluding `data/`, `.venv`, caches,
   `.superpowers/`, `deploy/rollback-*`, ZIP, secrets) to `/app/youtube`; install
   `requirements.txt` with pip at build time.
+- Frontend cache busting: Altare's edge caches `.css`/`.js` by exact URL (24h
+  plain, 4h with a query string), including across redeploys. At build time
+  `deploy/combined/version_frontend.py` copies `frontend/` to the image and
+  appends one global content-hash `?v=<12 hex>` to local HTML asset URLs and
+  every relative ES module import. Source files stay unversioned; any frontend
+  edit changes every asset URL so cached old CSS/JS cannot be paired with new
+  HTML.
 - Add `supervisor` (pip) to run the three processes and log to stdout/stderr so
   Altare's app logs show everything.
 
@@ -271,7 +278,9 @@ compose):
 ## 5. Verification / smoke checklist
 
 - `GET https://<youtube-host>/health` → `{"status":"ok"}`; page loads, SSE job
-  updates live, one small keyword search + export works.
+  updates live, one small keyword search + export works. `/` references
+  `/css/theme.css?v=<hash>` and `/js/app.js?v=<hash>`, and the versioned assets
+  serve the current release rather than Altare's cached old plain URLs.
 - Download tab unaffected: `/api/bootstrap` reports `ffmpeg_available: true`
   (non-YouTube probe works; YouTube from datacenter IP still needs cookies).
 - `GET https://<youtube-host>/api/ping` (if routed) or any FreeLLMAPI-only path

@@ -1,12 +1,14 @@
 # Deploy to Altare
 
-> **Combined Docker App (prepared, not yet deployed):** `Dockerfile` builds one
-> image running YouTube Niche Hunter + FreeLLMAPI v0.16.80 behind Caddy, routed
-> by Host header on a single public port (`8080`), for one Altare Docker App
-> slot. See `docs/COMBINED_DOCKER_DEPLOY.md` for image publishing, Altare
-> variables/data folder/hostnames, `FREEAPI_CONFIG_JSON`, cutover from the
-> direct server below, smoke tests and rollback. The section below documents the
-> currently live direct Python server until that cutover happens.
+> **Combined Docker App deployed 2026-12-21:** `Dockerfile` runs YouTube Niche
+> Hunter + FreeLLMAPI v0.16.80 behind Caddy on one Altare Docker App slot.
+> YouTube is at <https://yt-niche.go.altare.global>; FreeLLMAPI is at
+> <https://yt-niche-llm.go.altare.global> with OpenAI-compatible `/v1`.
+> The app runs in Prague (`cz-prg`), image tag
+> `sha-886fd078ced9cb451f2eb54f616fe6607b9dfac0`, with data folder `/data`.
+> See `docs/COMBINED_DOCKER_DEPLOY.md` for the final architecture, variables,
+> custom provider setup, smoke tests and rollback. The section below documents
+> the previous direct Python server for rollback context.
 
 ## Deployed instance (2026-12-20)
 

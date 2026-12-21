@@ -1,7 +1,7 @@
 # YouTube Niche Hunter + FreeLLMAPI on one Altare slot (combined Docker App)
 
 - Date: 2026-12-21
-- Status: Draft, pending user approval
+- Status: Approved and deployed 2026-12-21
 - User decision (2026-12-21): use FreeLLMAPI's built-in custom provider
   (OpenAI-compatible) support, do not fork or modify FreeLLMAPI, and combine
   the two services now ("kết hợp luôn").

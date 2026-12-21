@@ -1,8 +1,15 @@
 # Combined Docker App: YouTube Niche Hunter + FreeLLMAPI
 
-> Status: **prepared, not yet deployed.** The live instance is still the direct
-> Python server described in `docs/ALTARE_DEPLOY.md`. Use this guide for the
-> cutover to one Altare Docker App sharing the single free app slot.
+> Status: **deployed 2026-12-21.** The combined app is live on Altare in the
+> single free Docker App slot. Use this guide for the architecture, operations,
+> custom provider setup and rollback details.
+
+Live URLs:
+
+- YouTube Niche Hunter: <https://yt-niche.go.altare.global>
+- FreeLLMAPI dashboard/API: <https://yt-niche-llm.go.altare.global>
+- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-886fd078ced9cb451f2eb54f616fe6607b9dfac0`
+- Altare location: `cz-prg` (Prague); data folder: `/data`
 
 ## What this image contains
 

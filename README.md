@@ -56,4 +56,7 @@ To run this app and a self-hosted FreeLLMAPI endpoint (OpenAI-compatible
 combined image in `Dockerfile`: Caddy routes by Host header to the YouTube app
 (`127.0.0.1:8501`) or FreeLLMAPI (`127.0.0.1:3001`). Build/publish, Altare
 variables, FreeLLMAPI admin/provider setup, cutover and rollback are documented
-in `docs/COMBINED_DOCKER_DEPLOY.md`. Status: prepared, not yet deployed.
+in `docs/COMBINED_DOCKER_DEPLOY.md`. **Deployed 2026-12-21** on Altare:
+
+- YouTube: <https://yt-niche.go.altare.global>
+- FreeLLMAPI: <https://yt-niche-llm.go.altare.global> (`/v1`)

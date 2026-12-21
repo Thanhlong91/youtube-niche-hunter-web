@@ -14,3 +14,7 @@ data/uploads/*
 data/artifacts/*
 outputs/
 *.log
+*.zip
+data/downloads/
+data/uploads/
+data/artifacts/

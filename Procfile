@@ -1,1 +1,1 @@
-web: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true --browser.gatherUsageStats false
+web: python -m uvicorn web.server:app --host 0.0.0.0 --port $PORT

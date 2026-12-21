@@ -110,8 +110,15 @@ class DeepAnalyzer:
             if progress_callback:
                 progress_callback(30)
 
+            about = self._fetch_about_metadata(channel_id)
+            log.debug(
+                f"[DeepAnalyzer] About metadata: subscribers={about.get('subscriber_count', 0)} "
+                f"videos={about.get('video_count', 0)} total_views={about.get('total_view', 0)} "
+                f"joined={about.get('joined_date')}"
+            )
+
             log.debug("[DeepAnalyzer] Step 2: Locating oldest video ID")
-            oldest_id, oldest_published_text = self._fetch_oldest_video_info_innertube(channel_id)
+            oldest_id, oldest_published_text, newest_published_text = self._fetch_videos_tab_info(channel_id)
             if not oldest_id:
                 log.warning("      Oldest tab not found. Falling back to last entry.")
                 if newest_videos:
@@ -121,7 +128,8 @@ class DeepAnalyzer:
                     )
             log.debug(
                 f"[DeepAnalyzer] Step 2 done: oldest_id={oldest_id} "
-                f"oldest_published_text={oldest_published_text}"
+                f"oldest_published_text={oldest_published_text} "
+                f"newest_published_text={newest_published_text}"
             )
 
             if progress_callback:
@@ -137,11 +145,23 @@ class DeepAnalyzer:
 
             first_date = self._fetch_video_date(oldest_id)
             last_date = self._fetch_video_date(newest_id)
+            if not first_date and about.get("joined_date"):
+                first_date = about["joined_date"]
+                log.debug(
+                    f"[DeepAnalyzer] Step 3 fallback: first_date={first_date} "
+                    f"from about join date"
+                )
             if not first_date and oldest_published_text:
                 first_date = self._estimate_date_from_relative_text(oldest_published_text)
                 log.debug(
                     f"[DeepAnalyzer] Step 3 fallback: estimated first_date={first_date} "
                     f"from '{oldest_published_text}'"
+                )
+            if not last_date and newest_published_text:
+                last_date = self._estimate_date_from_relative_text(newest_published_text)
+                log.debug(
+                    f"[DeepAnalyzer] Step 3 fallback: estimated last_date={last_date} "
+                    f"from '{newest_published_text}'"
                 )
             log.debug(f"[DeepAnalyzer] Step 3 done: first_date={first_date} last_date={last_date}")
 
@@ -149,8 +169,14 @@ class DeepAnalyzer:
                 progress_callback(90)
 
             info.channel_name = data_newest.get("channel", channel_name) or channel_name
-            info.subscriber_count = data_newest.get("channel_follower_count", 0) or 0
-            channel_video_count = self._fetch_channel_video_count(channel_id)
+            info.subscriber_count = int(
+                about.get("subscriber_count")
+                or data_newest.get("channel_follower_count")
+                or 0
+            )
+            channel_video_count = int(about.get("video_count") or 0)
+            if channel_video_count <= 0:
+                channel_video_count = self._fetch_channel_video_count(channel_id)
             info.total_videos = channel_video_count if channel_video_count > len(newest_videos) else len(newest_videos)
 
             info.first_video_date = first_date
@@ -169,7 +195,9 @@ class DeepAnalyzer:
 
             info.recent_views = list(reversed(all_views))
             info.total_view = sum(all_views)
-            channel_total_view = self._fetch_channel_total_view(channel_id)
+            channel_total_view = int(about.get("total_view") or 0)
+            if channel_total_view <= 0:
+                channel_total_view = self._fetch_channel_total_view(channel_id)
             if channel_total_view > info.total_view:
                 log.info(f"Using channel-about total view ({channel_total_view:,}) instead of sum ({info.total_view:,})")
                 info.total_view = channel_total_view
@@ -207,6 +235,169 @@ class DeepAnalyzer:
             info.error_message = str(exc)
 
         return info
+
+    _MONTHS = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+
+    def fetch_about_metadata(self, channel_id: str) -> dict:
+        """Public wrapper for the /about metadata lookup (used by the web app
+        to add an arbitrary channel ID to the watchlist without a deep scan)."""
+        return self._fetch_about_metadata(channel_id)
+
+    def _fetch_about_metadata(self, channel_id: str) -> dict:
+        """Fetch subscriber/video/view/join metadata from the /about page.
+
+        The about page embeds an `aboutChannelViewModel` inside ytInitialData
+        with subscriberCountText, videoCountText, viewCountText and
+        joinedDateText, plus the channel title in channelMetadataRenderer.
+        One request replaces the fragile subscribers-from-yt-dlp lookup and
+        the broken video-count regex.
+        """
+        from web.logging import log
+
+        url = f"https://www.youtube.com/channel/{channel_id}/about"
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        cookie_str = _build_cookie_header(self.cookie_path)
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+        except Exception as e:
+            log.debug(f"About metadata fetch failed for {channel_id}: {e}")
+            return {}
+
+        data = self._parse_yt_initial_data(html)
+        if not data:
+            log.debug(f"About metadata: ytInitialData not parseable for {channel_id}")
+            return {}
+        view_model = self._find_first_key(data, "aboutChannelViewModel")
+        if not isinstance(view_model, dict):
+            log.debug(f"About metadata: aboutChannelViewModel not found for {channel_id}")
+            return {}
+
+        channel_meta = data.get("metadata", {}).get("channelMetadataRenderer", {})
+        channel_name = str(channel_meta.get("title") or "").strip()
+
+        return {
+            "channel_name": channel_name or None,
+            "subscriber_count": self._parse_count_text(
+                self._node_text(view_model.get("subscriberCountText"))
+            ),
+            "total_view": self._parse_count_text(
+                self._node_text(view_model.get("viewCountText"))
+            ),
+            "video_count": self._parse_count_text(
+                self._node_text(view_model.get("videoCountText"))
+            ),
+            "joined_date": self._parse_joined_date(view_model.get("joinedDateText")),
+        }
+
+    @staticmethod
+    def _parse_yt_initial_data(html: str) -> Optional[dict]:
+        """Extract and decode ytInitialData JSON from a YouTube page."""
+        match = re.search(r"var ytInitialData\s*=\s*(\{.*?\});\s*</script>", html, re.DOTALL)
+        if not match:
+            match = re.search(r"ytInitialData\s*=\s*(\{.*?\});", html, re.DOTALL)
+        if not match:
+            return None
+        try:
+            data = json.loads(match.group(1))
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _find_first_key(obj: object, key: str) -> object:
+        """Depth-first search for the first value stored under `key`."""
+        stack = [obj]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                if key in current:
+                    return current[key]
+                stack.extend(current.values())
+            elif isinstance(current, list):
+                stack.extend(current)
+        return None
+
+    @staticmethod
+    def _node_text(value: object) -> str:
+        """Return display text from a plain string or renderer text node."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            content = value.get("content")
+            if isinstance(content, str):
+                return content
+            return DeepAnalyzer._extract_text(value)
+        return str(value)
+
+    @staticmethod
+    def _parse_count_text(text: object) -> int:
+        """Parse labels like '4.36M subscribers', '80.9K', '1,234 videos'."""
+        if text is None:
+            return 0
+        if isinstance(text, (int, float)):
+            return int(text)
+        s = str(text).replace("\xa0", " ").strip()
+        match = re.search(r"\d[\d.,]*", s)
+        if not match:
+            return 0
+        token = match.group(0).rstrip(".,")
+        rest = s[match.end():].lstrip()
+        rest_lower = rest.lower()
+
+        multiplier = 1
+        if rest_lower[:1] in ("k", "m", "b", "t") and (
+            len(rest_lower) == 1 or not rest_lower[1].isalpha()
+        ):
+            multiplier = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12}[rest_lower[0]]
+        elif rest_lower.startswith(("thousand", "nghìn", "nghin")):
+            multiplier = 10**3
+        elif rest_lower.startswith(("million", "triệu", "trieu")):
+            multiplier = 10**6
+        elif rest_lower.startswith(("billion", "tỷ", "tỉ", "ty", "ti")):
+            multiplier = 10**9
+
+        if "," in token and "." in token:
+            token = token.replace(",", "")
+        elif "," in token:
+            parts = token.split(",")
+            if len(parts) == 2 and len(parts[1]) != 3:
+                token = token.replace(",", ".")
+            else:
+                token = token.replace(",", "")
+        try:
+            return int(round(float(token) * multiplier))
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _parse_joined_date(value: object) -> Optional[str]:
+        """Parse 'Joined Apr 7, 2017' (string or {content: ...}) to YYYYMMDD."""
+        text = DeepAnalyzer._node_text(value).strip()
+        match = re.search(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})", text)
+        if not match:
+            return None
+        month = DeepAnalyzer._MONTHS.get(match.group(1)[:3].lower())
+        if not month:
+            return None
+        try:
+            return date(int(match.group(3)), month, int(match.group(2))).strftime("%Y%m%d")
+        except ValueError:
+            return None
 
     def _fetch_channel_total_view(self, channel_id: str) -> int:
         """Fetch the channel's total view count from the /about page."""
@@ -351,9 +542,19 @@ class DeepAnalyzer:
         return updated
 
     def _fetch_oldest_video_info_innertube(self, channel_id: str) -> tuple[Optional[str], Optional[str]]:
+        oldest_id, published_text, _ = self._fetch_videos_tab_info(channel_id)
+        return oldest_id, published_text
+
+    def _fetch_videos_tab_info(
+        self, channel_id: str
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """
         Fetch the oldest video ID by finding the 'Oldest' chip continuation token
         and querying the InnerTube /browse endpoint.
+
+        Returns (oldest_video_id, oldest_published_text, newest_published_text),
+        where published texts are relative labels like '6 years ago' / '2d ago'
+        extracted from the channel's /videos page lockups.
         """
         from web.logging import log
         import time as ttime
@@ -383,12 +584,12 @@ class DeepAnalyzer:
                     ttime.sleep(wait)
                     continue
                 log.debug(f"[OldestLookup:{channel_id}] HTTP {e.code}")
-                return None, None
+                return None, None, None
             except urllib.error.URLError as e:
                 log.debug(f"[OldestLookup:{channel_id}] URLError: {e}")
-                return None, None
+                return None, None, None
         if not html:
-            return None, None
+            return None, None, None
 
         log.debug(f"[OldestLookup:{channel_id}] page fetched html_len={len(html)}")
 
@@ -397,13 +598,18 @@ class DeepAnalyzer:
             match = re.search(r"ytInitialData\s*=\s*(\{.*?\});", html)
         if not match:
             log.debug(f"[OldestLookup:{channel_id}] FAIL regex ytInitialData not found")
-            return None, None
+            return None, None, None
 
         try:
             data = json.loads(match.group(1))
         except Exception as exc:
             log.debug(f"[OldestLookup:{channel_id}] FAIL json parse {type(exc).__name__}: {exc}")
-            return None, None
+            return None, None, None
+
+        newest_published_text = DeepAnalyzer._extract_newest_published_text(data)
+        log.debug(
+            f"[OldestLookup:{channel_id}] newest_published_text='{newest_published_text}'"
+        )
 
         tabs = (
             data.get("contents", {})
@@ -487,7 +693,7 @@ class DeepAnalyzer:
 
         if not video_tab_found:
             log.debug(f"[OldestLookup:{channel_id}] FAIL video tab not found")
-            return None, None
+            return None, None, newest_published_text
 
         if not token:
             preview = chip_candidates[:8]
@@ -495,7 +701,7 @@ class DeepAnalyzer:
                 f"[OldestLookup:{channel_id}] FAIL oldest chip/token not found "
                 f"chip_candidates={preview}"
             )
-            return None, None
+            return None, None, newest_published_text
 
         client = {
             "clientName": "WEB",
@@ -533,39 +739,83 @@ class DeepAnalyzer:
                             f"[OldestLookup:{channel_id}] SUCCESS (videoRenderer) "
                             f"oldest_video_id={video_id} published='{published_text}'"
                         )
-                        return video_id, published_text
+                        return video_id, published_text, newest_published_text
 
                     # Format 2 (new lockupViewModel): YouTube returns this for large channels
                     lockup = content.get("lockupViewModel", {})
                     if lockup:
                         video_id = lockup.get("contentId", "")
                         if video_id:
-                            # Extract upload date from metadata rows
-                            published_text = ""
-                            md_rows = (
-                                lockup.get("metadata", {})
-                                .get("lockupMetadataViewModel", {})
-                                .get("metadata", {})
-                                .get("contentMetadataViewModel", {})
-                                .get("metadataRows", [])
-                            )
-                            # Row 1 typically has views + relative date (e.g. "3 years ago")
-                            if len(md_rows) > 1:
-                                parts = md_rows[1].get("metadataParts", [])
-                                if len(parts) > 1:
-                                    published_text = parts[1].get("text", {}).get("content", "")
+                            published_text = DeepAnalyzer._extract_lockup_published_text(lockup)
                             log.debug(
                                 f"[OldestLookup:{channel_id}] SUCCESS (lockupViewModel) "
                                 f"oldest_video_id={video_id} published='{published_text}'"
                             )
-                            return video_id, published_text
+                            return video_id, published_text, newest_published_text
 
         log.debug(f"[OldestLookup:{channel_id}] FAIL browse parse no videoId found")
-        return None, None
+        return None, None, newest_published_text
 
     def _fetch_oldest_video_id_innertube(self, channel_id: str) -> Optional[str]:
         oldest_id, _ = self._fetch_oldest_video_info_innertube(channel_id)
         return oldest_id
+
+    @staticmethod
+    def _extract_lockup_published_text(lockup: dict) -> str:
+        """Read the relative upload date from a lockupViewModel's metadata rows.
+
+        Newer YouTube lockups put views + date in one metadata row
+        ([views, '2d ago' / '2 days ago']), so scan every row/part for a
+        relative-date label and prefer the long accessibility label.
+        """
+        md_rows = (
+            lockup.get("metadata", {})
+            .get("lockupMetadataViewModel", {})
+            .get("metadata", {})
+            .get("contentMetadataViewModel", {})
+            .get("metadataRows", [])
+        )
+        date_tokens = ("ago", "trước", "truoc", "today", "hôm nay", "hom nay", "yesterday", "hôm qua", "hom qua")
+        candidates = []
+        for row in md_rows:
+            for part in row.get("metadataParts", []):
+                label = str(part.get("accessibilityLabel") or "").strip()
+                text = str((part.get("text") or {}).get("content") or "").strip()
+                for value in (label, text):
+                    if value and any(token in value.lower() for token in date_tokens):
+                        candidates.append(value)
+        for candidate in candidates:
+            if " " in candidate:
+                return candidate
+        return candidates[0] if candidates else ""
+
+    @staticmethod
+    def _extract_newest_published_text(data: dict) -> Optional[str]:
+        """Return the relative upload date of the first video on the Videos tab."""
+        tabs = (
+            data.get("contents", {})
+            .get("twoColumnBrowseResultsRenderer", {})
+            .get("tabs", [])
+        )
+        for tab in tabs:
+            renderer = tab.get("tabRenderer", {})
+            title = str(renderer.get("title") or "").lower()
+            if "video" not in title:
+                continue
+            grid = renderer.get("content", {}).get("richGridRenderer", {})
+            for item in grid.get("contents", []):
+                content = item.get("richItemRenderer", {}).get("content", {})
+                vr = content.get("videoRenderer", {})
+                if vr and "videoId" in vr:
+                    text = DeepAnalyzer._extract_text(vr.get("publishedTimeText"))
+                    if text:
+                        return text
+                lockup = content.get("lockupViewModel", {})
+                if lockup:
+                    text = DeepAnalyzer._extract_lockup_published_text(lockup)
+                    if text:
+                        return text
+        return None
 
     @staticmethod
     def _extract_oldest_token_from_chip(chip_vm: dict, oldest_keywords: tuple[str, ...]) -> Optional[str]:
@@ -625,9 +875,9 @@ class DeepAnalyzer:
     @staticmethod
     def _estimate_date_from_relative_text(relative_text: Optional[str]) -> Optional[str]:
         """
-        Convert relative labels like '1 year ago' or '1 năm trước' into
-        an approximate YYYY-MM-DD date string. This is used only as a
-        fallback when direct upload_date extraction fails.
+        Convert relative labels like '1 year ago', '2d ago' or '1 năm trước'
+        into an approximate YYYYMMDD date string. Used only as a fallback
+        when direct upload_date extraction is unavailable.
         """
         if not relative_text:
             return None
@@ -636,26 +886,31 @@ class DeepAnalyzer:
         text = re.sub(r"\s+", " ", text)
 
         if any(token in text for token in ("today", "hôm nay")):
-            return date.today().isoformat()
+            return date.today().strftime("%Y%m%d")
         if any(token in text for token in ("yesterday", "hôm qua")):
-            return (date.today() - timedelta(days=1)).isoformat()
+            return (date.today() - timedelta(days=1)).strftime("%Y%m%d")
 
         patterns = [
-            (r"(\d+)\s+year[s]?\s+ago", 365),
-            (r"(\d+)\s+month[s]?\s+ago", 30),
-            (r"(\d+)\s+week[s]?\s+ago", 7),
-            (r"(\d+)\s+day[s]?\s+ago", 1),
-            (r"(\d+)\s+năm\s+trước", 365),
-            (r"(\d+)\s+tháng\s+trước", 30),
-            (r"(\d+)\s+tuần\s+trước", 7),
-            (r"(\d+)\s+ngày\s+trước", 1),
+            (r"(\d+)\s*(?:years?|yrs?|y)\s+ago", 365),
+            (r"(\d+)\s*(?:months?|mos?|mo)\s+ago", 30),
+            (r"(\d+)\s*(?:weeks?|wks?|w)\s+ago", 7),
+            (r"(\d+)\s*(?:days?|d)\s+ago", 1),
+            (r"(\d+)\s*(?:hours?|hrs?|h)\s+ago", 0),
+            (r"(\d+)\s*(?:minutes?|mins?|min)\s+ago", 0),
+            (r"(\d+)\s*(?:seconds?|secs?|s)\s+ago", 0),
+            (r"(\d+)\s*năm\s+trước", 365),
+            (r"(\d+)\s*tháng\s+trước", 30),
+            (r"(\d+)\s*tuần\s+trước", 7),
+            (r"(\d+)\s*ngày\s+trước", 1),
+            (r"(\d+)\s*giờ\s+trước", 0),
+            (r"(\d+)\s*phút\s+trước", 0),
         ]
 
         for pattern, unit_days in patterns:
             match = re.search(pattern, text)
             if match:
                 amount = int(match.group(1))
-                return (date.today() - timedelta(days=amount * unit_days)).isoformat()
+                return (date.today() - timedelta(days=amount * unit_days)).strftime("%Y%m%d")
 
         return None
 

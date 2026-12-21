@@ -1,0 +1,26 @@
+# Local test only. Altare builds/pulls the image directly; see
+# docs/COMBINED_DOCKER_DEPLOY.md for the Altare deployment.
+#
+#   cd deploy/combined
+#   docker compose up --build
+#
+#   http://localhost:8080       -> YouTube Niche Hunter
+#   http://llm.localhost:8080   -> FreeLLMAPI dashboard (/v1 for API clients)
+services:
+  combined:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: youtube-niche-hunter-combined:local
+    ports:
+      - "8080:8080"
+    environment:
+      LLM_HOST: llm.localhost
+      # Leave ENCRYPTION_KEY unset: entrypoint.sh creates
+      # /data/freellmapi/.encryption-key on first boot and reuses it.
+    volumes:
+      - combined-data:/data
+    restart: unless-stopped
+
+volumes:
+  combined-data:

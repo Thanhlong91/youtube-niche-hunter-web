@@ -1,0 +1,338 @@
+# Combined Docker App: YouTube Niche Hunter + FreeLLMAPI
+
+> Status: **prepared, not yet deployed.** The live instance is still the direct
+> Python server described in `docs/ALTARE_DEPLOY.md`. Use this guide for the
+> cutover to one Altare Docker App sharing the single free app slot.
+
+## What this image contains
+
+One image (`Dockerfile`) runs three processes under `supervisord`:
+
+| Process | Listens on | Publicly reachable? |
+| --- | --- | --- |
+| Caddy reverse proxy | `$PORT` (default `8080`) | Yes, the only Altare app port |
+| YouTube Niche Hunter (`web.server:app`, FastAPI + static SPA) | `127.0.0.1:8501` | Only through Caddy |
+| FreeLLMAPI `v0.16.80` (unmodified upstream build) | `127.0.0.1:3001` | Only through Caddy |
+
+Caddy picks the backend from the request's **Host header**:
+
+- `$LLM_HOST` or `$LLM_HOST_ALT` -> FreeLLMAPI (dashboard `/`, admin API `/api/*`,
+  OpenAI-compatible API `/v1/*`, `/v1beta/*`).
+- Anything else -> YouTube Niche Hunter (SPA, `/api/*`, `/health`, SSE jobs,
+  video downloader).
+
+Host-based routing avoids the `/api/*` collision between the two apps: both
+services keep their own paths unchanged and no FreeLLMAPI source code is
+modified. Custom OpenAI-compatible providers use FreeLLMAPI's built-in
+`customProviders` support, so they do not depend on catalog sync.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `Dockerfile` | Multi-stage image: Node 24 builds FreeLLMAPI from the pinned tag `v0.16.80` (commit `0e1bfea…`) and prunes production deps; Python 3.12 runtime adds the YouTube app, Node binary, Caddy and supervisor. |
+| `.dockerignore` | Keeps data, caches, `.env`, tests, docs and old deploy folders out of the build context. |
+| `deploy/combined/entrypoint.sh` | Creates `/data` subfolders, generates/loads the FreeLLMAPI encryption key, normalises `LLM_HOST`/`LLM_HOST_ALT`, exports env, starts `supervisord`. |
+| `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`). |
+| `deploy/combined/Caddyfile` | Host routing, unbuffered SSE, forwards `X-Forwarded-Proto` to FreeLLMAPI. |
+| `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` through Caddy, including Host routing. |
+| `deploy/combined/freellmapi.config.example.json` | Example `FREEAPI_CONFIG_JSON` with admin, two custom OpenAI-compatible providers and routing. |
+| `deploy/combined/docker-compose.yml` | Local test only. |
+| `.github/workflows/publish-image.yml` | Builds and pushes `linux/amd64` to GHCR on `main`, tags `v*`, or manual dispatch. |
+| `docs/superpowers/specs/2026-12-21-combined-altare-docker-design.md` | Design rationale, cutover, rollback and verification plan. |
+
+## Environment variables
+
+All are optional except `LLM_HOST` (and the FreeLLMAPI admin choice below).
+Altare stores variables encrypted; names cannot start with `ALTARE`, and all
+variables together are limited to 200 entries / 32 KB.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `LLM_HOST` | `llm.invalid` (warning; FreeLLMAPI unreachable) | Hostname that routes to FreeLLMAPI, e.g. `yt-llm.go.altare.global`. A scheme/path/port/trailing dot is tolerated and stripped. |
+| `LLM_HOST_ALT` | `llm-alt.invalid` | Optional second hostname for FreeLLMAPI. |
+| `ENCRYPTION_KEY` | auto-generated | 64 hex characters. If unset, the entrypoint creates `/data/freellmapi/.encryption-key` on first boot and reuses it. If you set it, set it **before** first boot and keep it; changing it makes stored provider keys unreadable. |
+| `FREEAPI_CONFIG_JSON` | unset | Declarative FreeLLMAPI startup config (see below). Recommended on Altare because Docker Apps have no file upload API for `/data`. |
+| `FREEAPI_CONFIG_PATH` | unset | Alternative config file path (useful locally with a mounted volume). |
+| `ALLOWED_HOSTS` | unset (guard off) | Optional comma-separated Host allow-list for FreeLLMAPI; set to `$LLM_HOST` (+ `,$LLM_HOST_ALT`) to reject other Host headers. |
+| `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS` | unset | Optional `true` to block custom provider URLs pointing at private/loopback networks. |
+| `TRUST_PROXY` | `1` | Set by the entrypoint; Caddy is the single local proxy hop. |
+| `PORT` | `8080` | Must match the Altare app port and the Caddy listen port. Leave both at `8080` unless you change them together. |
+| `YOUTUBE_NICHE_DATA_DIR` | `/data/youtube` | YouTube SQLite sessions/watchlist/cache/cookies/download temp. |
+| `FREEAPI_DB_PATH` | `/data/freellmapi/freeapi.db` | FreeLLMAPI SQLite database. |
+| `YOUTUBE_LLM_BASE_URL` | `http://127.0.0.1:3001/v1` | Internal loopback base URL exported for optional use; not a public endpoint. |
+
+The image also sets `FREELLMAPI_INSTALL_METHOD=docker` (upstream behaviour) and
+`NODE_ENV=production`, and displays `FREELLMAPI_COMMIT_SHA` on the dashboard.
+
+The FreeLLMAPI unified API key is **not** part of this image. Never put it in
+frontend files or public YouTube app assets. Only the loopback service sees
+provider keys and the FreeLLMAPI database.
+
+## 1. Local test (optional, needs Docker)
+
+```powershell
+cd deploy/combined
+docker compose up --build
+```
+
+- <http://localhost:8080> -> YouTube Niche Hunter
+- <http://llm.localhost:8080> -> FreeLLMAPI dashboard, <http://llm.localhost:8080/api/ping>
+- `docker compose exec combined node /usr/local/bin/healthcheck.mjs`
+
+Quick API checks:
+
+- `GET http://llm.localhost:8080/api/ping` must return `{"status":"ok","timestamp":...}`;
+  the same path on `http://localhost:8080` must return 404 from YouTube.
+- `GET http://localhost:8080/health` must return `{"status":"ok"}` (no timestamp).
+- `docker compose restart`, then confirm `/data/freellmapi/.encryption-key`
+  and the DB persisted (provider keys remain decryptable).
+
+This workspace had no Docker engine when the files were prepared, so the image
+build and compose test above still need to be run once (locally or by the
+GitHub Actions build) before cutover.
+
+## 2. Publish the image
+
+1. Push this project to a GitHub repository (the folder is not a git repo yet)
+   on `main`, or run the **Publish combined image** workflow manually.
+2. The workflow builds `linux/amd64` and pushes:
+   - `ghcr.io/<owner>/<repo>:latest`
+   - `ghcr.io/<owner>/<repo>:sha-<commit>`
+   Image names are lowercased automatically.
+3. Make the GHCR package pullable by Altare: either set the package visibility to
+   **public** (GitHub → Packages → package → Settings), or keep it private and
+   give Altare a registry username + PAT with `read:packages` when creating the
+   Docker App (`--registry-user`, `--registry-token-stdin`). Altare only runs
+   `linux/amd64`.
+4. For reproducible deploys, prefer pinning the `:sha-<commit>` tag when creating
+   the app; switch to `:latest` + **Update automatically** if you want the
+   15-minute tag check.
+
+The first build is the slow one (Node dependencies + Vite build + pip wheels).
+The Dockerfile runs upstream's runtime self-check (`better-sqlite3`, `sharp`,
+`undici`) so a broken native module fails the build, not the live app.
+
+## 3. Create the Altare Docker App
+
+Always Free has one app slot, so the old direct Python server
+(`youtube-niche-hunter-web`) must be removed/replaced as part of the cutover.
+
+### Console fields (`Apps → New app → Docker image`)
+
+| Field | Value |
+| --- | --- |
+| Image | `ghcr.io/<owner>/<repo>:latest` (or `:sha-<commit>`) |
+| Port | `8080` (the port the image exposes) |
+| Data folder | `/data` (must be set in Settings → Image; there is no CLI flag) |
+| Variables | `LLM_HOST`, optional `LLM_HOST_ALT`, `FREEAPI_CONFIG_JSON`, optional `ENCRYPTION_KEY`, `ALLOWED_HOSTS` |
+| Region | closest to you, e.g. Singapore if listed |
+| Size | at least 1024 MB / 100% CPU (defaults); 2048 MB is safer for concurrent yt-dlp + Node + FastAPI |
+| Update automatically | on only if you deploy `:latest` |
+
+Equivalent CLI after `altr login`:
+
+```sh
+altr server locations                       # pick a location slug
+altr docker create yt-niche ghcr.io/<owner>/<repo>:latest \
+  --port 8080 --memory 2048 --cpu 100 --location <slug> --auto-update \
+  -e LLM_HOST=<llm-host> \
+  -e FREEAPI_CONFIG_JSON='<json>'
+```
+
+Then in the console **Settings → Image** set **Data folder** to `/data`.
+
+### Hostnames
+
+The app's automatic HTTPS address is `https://<name>.go.altare.global` (a
+short suffix is added if the name is taken). Use it for **YouTube**, so its
+Host never matches `LLM_HOST` and every request goes to the YouTube app.
+
+Add a second name for **FreeLLMAPI** on the app's **Network** page, or:
+
+```sh
+altr domains add yt-niche yt-niche-llm      # -> yt-niche-llm.go.altare.global
+# or your own domain: altr domains add yt-niche llm.example.com  (CNAME where it prints)
+altr domains ls yt-niche
+```
+
+Put that hostname (no `https://`) in `LLM_HOST` and redeploy/restart. If you
+want a second alias for FreeLLMAPI, add it the same way and set `LLM_HOST_ALT`.
+A Docker App can hold several names (up to 5 domains).
+
+**Verify Host routing right after the first deploy** (it depends on Altare's
+edge forwarding the original Host header to the app port, which had not been
+confirmed empirically when this guide was written):
+
+```sh
+curl -s https://<llm-host>/api/ping      # {"status":"ok","timestamp":"..."}
+curl -s -o /dev/null -w "%{http_code}\n" https://<youtube-host>/api/ping   # 404 (YouTube FastAPI)
+curl -s https://<youtube-host>/health    # {"status":"ok"} (no timestamp)
+```
+
+The container `HEALTHCHECK` performs the same two checks locally every 30 s
+against `127.0.0.1:$PORT` with the configured Host names. If the second check
+fails while the dashboard works on loopback logs, the edge is not forwarding the
+Host header: add a user-owned domain name via CNAME (still delivered to the same
+app port) and use that for `LLM_HOST`. Path-based routing is intentionally not
+used because both services own `/api/*`.
+
+## 4. FreeLLMAPI first boot: admin, custom providers, unified key
+
+### Admin account
+
+Pick one:
+
+- **Declarative (recommended):** include `"admin": {"email": "...", "password": "..."}`
+  in `FREEAPI_CONFIG_JSON`. FreeLLMAPI creates the first account on boot while
+  its users table is empty. After an account exists, the `admin` block is
+  ignored, so later config edits cannot reset the password.
+- **First-run setup code:** leave `admin` out, then read the container logs
+  (`altr logs <app> --tail 200`) for the setup code printed on boot and enter it
+  in the dashboard's first-run screen. Because the image runs in Docker install
+  mode, remote setup requires that code (`GET /api/auth/status` reports whether
+  setup is needed). The code is regenerated on each boot until an admin exists.
+
+Example `FREEAPI_CONFIG_JSON` with two custom OpenAI-compatible endpoints (copy
+`deploy/combined/freellmapi.config.example.json` and replace placeholders):
+
+```json
+{
+  "admin": { "email": "you@example.com", "password": "<long-password>" },
+  "customProviders": [
+    {
+      "baseUrl": "https://api.example-free-endpoint.com/v1",
+      "apiKey": "<that-endpoint's-api-key>",
+      "label": "Free OpenAI-compatible endpoint A",
+      "models": [
+        { "model": "<model-id>", "displayName": "Endpoint A Model", "supportsTools": true, "supportsVision": false }
+      ]
+    }
+  ],
+  "routing": { "strategy": "balanced" }
+}
+```
+
+- `baseUrl` must be the OpenAI-compatible root ending in `/v1` (chat,
+  embeddings, images, audio supported; video is not). No per-endpoint custom
+  headers. Custom models are stored as user models and join routing, bandit
+  scoring, sticky sessions (30 min), cooldowns and failover.
+- `routing.strategy` accepts `priority`, `balanced`, `smartest`, `fastest`,
+  `reliable`, `custom` or `decision` (`balanced` is the default in the example);
+  fixed order can also be expressed with `fallback` rows or a named chain
+  (`auto:<name>`). See the design spec for the full schema notes.
+- Invalid config stops FreeLLMAPI startup; individually invalid entries are
+  skipped with `[config]` warnings in the logs. Check logs after changing it.
+- If the JSON is too large for Altare's 32 KB variable budget, configure custom
+  providers from the dashboard instead; the declarative config is a startup
+  convenience, not a requirement.
+
+### Unified API key and external use
+
+In the dashboard, create/copy the unified API key. External OpenAI-compatible
+clients use:
+
+```text
+Base URL: https://<llm-host>/v1
+API key:  <FreeLLMAPI unified key>
+```
+
+Smoke call:
+
+```sh
+curl -s https://<llm-host>/v1/chat/completions \
+  -H "Authorization: Bearer <unified-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
+```
+
+`GET https://<llm-host>/v1/models` lists the selectable models. The public
+YouTube host must never route to `/v1/*` or expose the unified key.
+
+## 5. Cutover from the current Python server
+
+1. **Back up first.** Download the old server's data
+   (`/home/container/project/data`, ~0.6 MB: SQLite sessions, watchlist,
+   saturation cache) and keep the current ZIP + `app.py` (or
+   `deploy/rollback-2026-12-20/`) so the old server can be restored quickly.
+2. **Approve the downtime window** and the new HTTPS URLs. Old
+   `http://sg-sgp11.altare.global:26074` bookmarks stop working.
+3. **Create the Docker App** as in section 3 while the old server still runs (if
+   the free plan blocks a second app because the slot is occupied, take a final
+   backup and remove the old server first). Watch `altr logs <app> --tail 100`
+   until supervisord reports all three programs running.
+4. **Smoke test** (section 6). Fix hostnames/env before deleting anything else.
+5. **Remove the old Python server** once both services pass. No automatic
+   migration is performed: old in-memory/DB sessions and the watchlist are not
+   imported into `/data/youtube`; treat them as disposable or re-upload manually
+   if you choose to later.
+
+Rollback during cutover: keep the old server's backup ZIP and bootstrap; if the
+Docker App cannot be made healthy, recreate the Python server from the backup
+(`docs/ALTARE_DEPLOY.md`). After cutover, a new image that fails to install
+makes Altare restart the previous image automatically.
+
+## 6. Smoke checklist after deploy
+
+YouTube host (`https://<name>.go.altare.global`):
+
+- [ ] `/health` -> `{"status":"ok"}`.
+- [ ] Page loads the 8-tab layout including `🎬 Tải Video`.
+- [ ] `/api/bootstrap` includes `download.ffmpeg_available: true`.
+- [ ] One small Keyword Search streams progress/logs over SSE and merges results.
+- [ ] Downloader probe works (non-YouTube source or cookie flow as before) and temp files are cleaned up.
+- [ ] `/api/ping` returns 404 (does not leak FreeLLMAPI) and `/v1/models` is not served.
+
+FreeLLMAPI host (`https://<llm-host>`):
+
+- [ ] `/api/ping` -> `{"status":"ok","timestamp":"..."}` (proves Host routing).
+- [ ] Dashboard loads; admin login works (declarative admin or setup code).
+- [ ] Custom OpenAI-compatible providers appear and a test chat reaches them
+      (failover/cooldown visible if one endpoint is intentionally broken).
+- [ ] `/v1/models` and a `/v1/chat/completions` call work with the unified key;
+      no key and a wrong key are rejected.
+- [ ] Ports `3001` and `8501` are not reachable from the internet (single port only).
+
+Persistence/ops:
+
+- [ ] Redeploy or restart the app; `ENCRYPTION_KEY` is still the same (logs say
+      "using ... from /data/freellmapi/.encryption-key"), provider keys still
+      decrypt, YouTube watchlist/cache survive, and `.encryption-key` is mode 600.
+- [ ] Container health status is healthy (Altare console app health / deploy status).
+- [ ] Logs show no repeated `supervisord` restarts or `[config]` errors.
+
+## 7. Security notes
+
+- The YouTube URL is public; its existing warning about cookies and the
+  request-only Gemini key still applies. Never add FreeLLMAPI's key to it.
+- FreeLLMAPI's admin password, unified key and provider keys live in `/data`
+  (SQLite, encrypted with `ENCRYPTION_KEY`) or Altare encrypted variables.
+  Protect the FreeLLMAPI hostname; optionally restrict it in Altare DNS firewall
+  or set `ALLOWED_HOSTS` so an unexpected Host header cannot reach it.
+- `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` prevents a custom provider URL from
+  targeting loopback/private ranges inside the container.
+- Caddy passes Altare's `X-Forwarded-Proto` through to FreeLLMAPI so its
+  secure-context headers behave on HTTPS; in local HTTP compose the header is
+  absent and FreeLLMAPI treats the request as plain HTTP.
+
+## 8. Updating and troubleshooting
+
+- **Update the combined image:** change code, push to `main` (new `:sha` and
+  `:latest`), then `altr docker redeploy <app>` or let the 15-minute auto-update
+  pull `:latest`.
+- **Update FreeLLMAPI:** bump `FREELLMAPI_REF` and `FREELLMAPI_COMMIT` build args
+  in `Dockerfile`; the build fails if the tag no longer resolves to that commit.
+- **Changing port/variables/data folder restarts the app;** changing the image
+  tag/login redeploys it. Files outside `/data` are replaced on redeploy.
+- **`LLM_HOST` unset warning:** the entrypoint logs a warning and only YouTube is
+  reachable. Set `LLM_HOST` and restart.
+- **`ENCRYPTION_KEY must be 64 hex characters`:** the variable is malformed;
+  unset it to use the generated key file or supply a valid 64-hex value.
+- **`/api/ping` on the LLM host returns 404 / YouTube page:** Host routing did
+  not match. Confirm the name is attached to the app, equals `LLM_HOST`
+  (lowercased), and that the edge forwards the original Host header; fall back
+  to an own-domain CNAME name as described in section 3.
+- **Config JSON ignored at startup:** check logs for `[config]` warnings; if an
+  admin already exists the `admin` block is skipped by design.
+- **YouTube bot-check on downloads:** unchanged from `docs/ALTARE_DEPLOY.md`;
+  datacenter IPs may require browser cookies for YouTube.

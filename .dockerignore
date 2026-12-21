@@ -1,0 +1,24 @@
+# Local runtime data, caches and secrets must never enter the image build context.
+data/
+.env
+.env.*
+*.cookies.txt
+outputs/
+*.log
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Not needed inside the image
+.superpowers/
+deploy/rollback-2026-12-20/
+docs/
+tests/
+
+# VCS / CI metadata
+.git/
+.github/

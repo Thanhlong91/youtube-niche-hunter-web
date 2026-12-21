@@ -31,6 +31,28 @@ def _check(token: CancellationToken) -> None:
     token.raise_if_cancelled()
 
 
+def fetch_channel_profile(channel_id: str, cookie_path: str | None = None) -> ChannelInfo | None:
+    """Fetch minimal channel metadata from the /about page for an arbitrary ID.
+
+    Used by the watchlist "add by ID/URL" flow: one cheap request instead of a
+    full deep scan. Returns None when the channel cannot be resolved.
+    """
+    analyzer = DeepAnalyzer(cookie_path=cookie_path or "")
+    about = analyzer.fetch_about_metadata(channel_id)
+    if not about:
+        return None
+    return ChannelInfo(
+        channel_id=channel_id,
+        channel_name=str(about.get("channel_name") or channel_id),
+        channel_url=f"https://www.youtube.com/channel/{channel_id}",
+        subscriber_count=int(about.get("subscriber_count") or 0),
+        total_videos=int(about.get("video_count") or 0),
+        total_view=int(about.get("total_view") or 0),
+        first_video_date=about.get("joined_date"),
+        scan_status="done",
+    )
+
+
 def run_keyword_search(
     token: CancellationToken,
     progress: Progress,

@@ -16,7 +16,8 @@ COOKIES_FILE = str(COOKIE_PATH)
 SAT_CACHE_DIR = DATA_DIR / "sat_cache"
 ARTIFACT_DIR = DATA_DIR / "artifacts"
 UPLOAD_DIR = DATA_DIR / "uploads"
-for _path in (SAT_CACHE_DIR, ARTIFACT_DIR, UPLOAD_DIR):
+DOWNLOAD_DIR = DATA_DIR / "downloads"
+for _path in (SAT_CACHE_DIR, ARTIFACT_DIR, UPLOAD_DIR, DOWNLOAD_DIR):
     _path.mkdir(parents=True, exist_ok=True)
 
 def cleanup_orphan_uploads(max_age_seconds: int = 3600) -> None:

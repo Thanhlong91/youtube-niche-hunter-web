@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -84,8 +85,28 @@ class JobManager:
         self._records: dict[str, _JobRecord] = {}
         self._active_job_id: Optional[str] = None
         self._lock = threading.RLock()
+        self._listeners: list[Callable[[JobStatus], None]] = []
         self._max_retained = max_retained
         self._retention_seconds = retention_seconds
+
+    def add_listener(self, fn: Callable[[JobStatus], None]) -> None:
+        with self._lock:
+            if fn not in self._listeners:
+                self._listeners.append(fn)
+
+    def remove_listener(self, fn: Callable[[JobStatus], None]) -> None:
+        with self._lock:
+            if fn in self._listeners:
+                self._listeners.remove(fn)
+
+    def _notify_locked(self, record: _JobRecord) -> None:
+        """Notify listeners with a frozen snapshot. Called under the RLock so
+        event order matches state-transition order; listeners must not block."""
+        for listener in list(self._listeners):
+            try:
+                listener(replace(record.status))
+            except Exception:  # noqa: BLE001 - a broken listener must never break jobs
+                logging.getLogger(__name__).exception("Job listener failed")
 
     def submit(
         self,
@@ -124,6 +145,7 @@ class JobManager:
             )
             self._records[job_id] = record
             self._active_job_id = job_id
+            self._notify_locked(record)
             record.future = self._executor.submit(self._run, job_id, fn)
             return job_id
 
@@ -133,6 +155,7 @@ class JobManager:
             if record is None:
                 return
             self._update_locked(record, state="running", message="Đang xử lý…")
+            self._notify_locked(record)
 
         def progress(value: int, message: str) -> None:
             with self._lock:
@@ -146,6 +169,7 @@ class JobManager:
                     message=str(message),
                     state=state,
                 )
+                self._notify_locked(current)
 
         try:
             result = fn(record.token, progress)
@@ -170,6 +194,7 @@ class JobManager:
                         result=result,
                         finished_at=_iso(_now()),
                     )
+                self._notify_locked(current)
         except (JobCancelled, InterruptedError):
             with self._lock:
                 current = self._records.get(job_id)
@@ -180,6 +205,7 @@ class JobManager:
                         message="Đã dừng.",
                         finished_at=_iso(_now()),
                     )
+                    self._notify_locked(current)
         except Exception as exc:  # pragma: no cover - exercised by live jobs
             log.error(f"[Job:{job_id}] {type(exc).__name__}: {exc}")
             with self._lock:
@@ -192,6 +218,7 @@ class JobManager:
                         error=str(exc),
                         finished_at=_iso(_now()),
                     )
+                    self._notify_locked(current)
         finally:
             with self._lock:
                 if self._active_job_id == job_id:
@@ -223,6 +250,7 @@ class JobManager:
                 return False
             record.token.cancel()
             self._update_locked(record, state="cancelling", message="Đang dừng sau request hiện tại…")
+            self._notify_locked(record)
             return True
 
     def acknowledge(self, job_id: str, session_id: str, generation_id: int) -> Any:

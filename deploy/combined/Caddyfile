@@ -1,0 +1,33 @@
+{
+	admin off
+	auto_https off
+}
+
+# One public port for both services. Altare terminates HTTPS at its edge and
+# forwards the original Host header; Caddy never obtains certificates itself.
+:{$PORT:8080} {
+	log {
+		output stderr
+		format console
+	}
+
+	# FreeLLMAPI: dashboard + admin API (/api/*) + OpenAI-compatible API (/v1/*)
+	@freellmapi host {$LLM_HOST:llm.invalid} {$LLM_HOST_ALT:llm-alt.invalid}
+	handle @freellmapi {
+		reverse_proxy 127.0.0.1:3001 {
+			# Stream SSE tokens and long responses without buffering.
+			flush_interval -1
+			# Keep the client-facing scheme Altare's edge reports, so FreeLLMAPI
+			# knows the browser is on HTTPS. Absent at the edge (e.g. local HTTP
+			# compose) the value stays empty and FreeLLMAPI treats it as plain HTTP.
+			header_up X-Forwarded-Proto {http.request.header.X-Forwarded-Proto}
+		}
+	}
+
+	# YouTube Niche Hunter: SPA, /api/*, /health, SSE job progress, downloads
+	handle {
+		reverse_proxy 127.0.0.1:8501 {
+			flush_interval -1
+		}
+	}
+}

@@ -1,0 +1,31 @@
+{
+  "admin": {
+    "email": "admin@example.com",
+    "password": "replace-with-a-long-password"
+  },
+  "customProviders": [
+    {
+      "baseUrl": "https://api.example-free-endpoint.com/v1",
+      "apiKey": "replace-with-that-endpoints-api-key",
+      "label": "Free OpenAI-compatible endpoint A",
+      "models": [
+        {
+          "model": "replace-with-model-id",
+          "displayName": "Endpoint A Model",
+          "supportsTools": true,
+          "supportsVision": false
+        }
+      ]
+    },
+    {
+      "baseUrl": "https://second.example-free-endpoint.com/v1",
+      "apiKey": "replace-with-that-endpoints-api-key",
+      "label": "Free OpenAI-compatible endpoint B",
+      "models": [
+        { "model": "model-fast" },
+        { "model": "model-strong", "supportsTools": true, "supportsVision": true }
+      ]
+    }
+  ],
+  "routing": { "strategy": "balanced" }
+}

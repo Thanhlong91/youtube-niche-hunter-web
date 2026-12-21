@@ -515,10 +515,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/dashboard")
     async def dashboard() -> dict[str, Any]:
+        sessions = list_sessions(limit=1000)
+        outlier_scans = list_outlier_scans(limit=1000)
         return {
-            "sessions": len(list_sessions(limit=1000)),
-            "outlier_scans": len(list_outlier_scans(limit=1000)),
+            "sessions": len(sessions),
+            "outlier_scans": len(outlier_scans),
             "blacklist": len(get_blacklist()),
+            "recent_sessions": sessions[:5],
+            "recent_outlier_scans": outlier_scans[:5],
         }
 
     # --- Trend Hunter: keyword search / load more / deep scan ---

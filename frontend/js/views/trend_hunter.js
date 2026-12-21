@@ -500,6 +500,16 @@ export default {
     }
     updateBars();
 
+    // Homepage shortcuts open the existing dialogs once the view is mounted.
+    if (handoff.trendHistory) {
+      handoff.trendHistory = false;
+      openRestoreModal(ctx);
+    }
+    if (handoff.trendCookie) {
+      handoff.trendCookie = false;
+      openCookieModal(ctx);
+    }
+
     return () => {
       unsubscribe();
       closeRowMenu();

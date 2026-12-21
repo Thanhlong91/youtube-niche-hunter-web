@@ -182,6 +182,21 @@ class TestSseDashboard(unittest.TestCase):
         self.assertGreaterEqual(data["outlier_scans"], 1)
         self.assertIsInstance(data["blacklist"], int)
 
+        # Workspace homepage needs the latest saved work, not only totals.
+        self.assertIn("recent_sessions", data)
+        self.assertIn("recent_outlier_scans", data)
+        self.assertGreaterEqual(len(data["recent_sessions"]), 1)
+        self.assertGreaterEqual(len(data["recent_outlier_scans"]), 1)
+        latest_session = data["recent_sessions"][0]
+        self.assertEqual(latest_session["id"], saved.json()["session_id"])
+        for key in ("keyword", "mode", "scanned_at", "row_count"):
+            self.assertIn(key, latest_session)
+        latest_scan = data["recent_outlier_scans"][0]
+        self.assertEqual(latest_scan["seed_url"], "UCdashseed")
+        self.assertEqual(latest_scan["mode"], "seed_channel")
+        for key in ("scanned_at", "row_count", "min_ratio", "max_subs"):
+            self.assertIn(key, latest_scan)
+
 
 if __name__ == "__main__":
     unittest.main()

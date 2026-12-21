@@ -4,6 +4,7 @@
 import { el, formatCount, formatRatio } from "../util.js";
 import { downloadFile } from "../api.js";
 import { runTool, stopTool, toolJob, toolResult, statusText } from "../components/toolkit.js";
+import { handoff } from "../handoff.js";
 
 const KIND = "outlier";
 
@@ -162,9 +163,8 @@ export default {
           const menuTd = el("td");
           const xrayButton = el("button", "btn small", "🔮 X-Ray");
           xrayButton.type = "button";
-          xrayButton.addEventListener("click", async () => {
+          xrayButton.addEventListener("click", () => {
             // Handoff: prepare the X-Ray target and switch tab (desktop behavior).
-            const { handoff } = await import("../handoff.js");
             handoff.xrayTarget = row.channel_url || row.channel_id;
             ctx.switchTab("xray");
           });
@@ -233,9 +233,73 @@ export default {
     stopBtn.disabled = !toolJob(ctx, KIND);
     exportButton.disabled = !initialResult;
 
+    // Homepage recent scan shortcut: load that saved scan into the result area.
+    const handoffScanId = handoff.outlierScanId;
+    handoff.outlierScanId = null;
+    if (handoffScanId) {
+      loadSavedScan(ctx, handoffScanId).catch((err) => ctx.toast(err.message, "error"));
+    }
+
     return unsubscribe;
   },
 };
+
+async function loadSavedScan(ctx, scanId) {
+  const detail = await ctx.fetchJson(`/api/outlier/history/${scanId}`);
+  applySavedScan(ctx, detail.videos || []);
+}
+
+function applySavedScan(ctx, videos) {
+  // Display a saved scan in the main result area (client-side shape matching
+  // the live result). The next server refresh replaces it with live state.
+  const repeated = computeRepeated(videos.map((video) => video.title || ""));
+  const result = {
+    results: videos.map((video) => ({
+      video_id: video.video_id || "",
+      title: video.title || "",
+      channel_id: video.channel_id || "",
+      channel_name: video.channel_name || "",
+      subscriber_count: video.subscriber_count || 0,
+      video_views: video.video_views || 0,
+      channel_avg_views: video.channel_avg_views || 0,
+      outlier_ratio: video.outlier_ratio || 0,
+      upload_date_text: video.upload_date_text || "",
+      video_url: video.video_url || "",
+      channel_url: video.channel_url || "",
+      thumbnail_url: video.thumbnail_url || "",
+    })),
+    count: videos.length,
+    repeated_keywords: repeated,
+  };
+  ctx.state.session.tools = ctx.state.session.tools || {};
+  ctx.state.session.tools.outlier = { job: null, result };
+  // Re-render through the store emitter (the view re-renders on ref change).
+  import("../store.js").then(({ emit }) => emit());
+}
+
+function computeRepeated(titles) {
+  const stopWords = new Set(["the", "and", "to", "of", "in", "for", "is", "on", "that", "by", "this", "with", "i", "you", "it", "not", "or", "be", "are", "from", "at", "as", "your", "all", "have", "new", "how", "what", "we", "my", "so", "up", "out", "if", "about", "who", "get", "which", "các", "và", "của", "cho", "với", "là", "trong", "để", "có", "không", "một", "những", "được", "này", "cũng", "đến", "khi", "người", "như", "ra", "về", "từ", "làm", "rằng"]);
+  const counter = new Map();
+  for (const title of titles) {
+    const words = (title.toLowerCase().match(/\b\w+\b/g) || []).filter((word) => !/^\d+$/.test(word) && word.length > 2 && !stopWords.has(word));
+    const seen = new Set();
+    for (const word of words) {
+      if (!seen.has(word)) {
+        seen.add(word);
+        counter.set(word, (counter.get(word) || 0) + 1);
+      }
+    }
+    for (let index = 0; index < words.length - 1; index += 1) {
+      const phrase = `${words[index]} ${words[index + 1]}`;
+      counter.set(phrase, (counter.get(phrase) || 0) + 1);
+    }
+  }
+  return [...counter.entries()]
+    .filter(([, count]) => count > 1)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 100)
+    .map(([word, count]) => ({ "Keyword / phrase": word, Videos: count }));
+}
 
 function openHistoryModal(ctx) {
   const container = document.createElement("div");
@@ -273,7 +337,7 @@ function openHistoryModal(ctx) {
       loadButton.addEventListener("click", async () => {
         try {
           const detail = await ctx.fetchJson(`/api/outlier/history/${scan.id}`);
-          renderSavedScan(detail.videos || []);
+          applySavedScan(ctx, detail.videos || []);
           modal.close();
         } catch (err) {
           ctx.toast(err.message, "error");
@@ -283,58 +347,6 @@ function openHistoryModal(ctx) {
       row.appendChild(loadButton);
       listContainer.appendChild(row);
     }
-  }
-
-  function renderSavedScan(videos) {
-    // Display a saved scan in the main result area (client-side shape matching
-    // the live result). The next server refresh replaces it with live state.
-    const repeated = computeRepeated(videos.map((video) => video.title || ""));
-    const result = {
-      results: videos.map((video) => ({
-        video_id: video.video_id || "",
-        title: video.title || "",
-        channel_id: video.channel_id || "",
-        channel_name: video.channel_name || "",
-        subscriber_count: video.subscriber_count || 0,
-        video_views: video.video_views || 0,
-        channel_avg_views: video.channel_avg_views || 0,
-        outlier_ratio: video.outlier_ratio || 0,
-        upload_date_text: video.upload_date_text || "",
-        video_url: video.video_url || "",
-        channel_url: video.channel_url || "",
-        thumbnail_url: video.thumbnail_url || "",
-      })),
-      count: videos.length,
-      repeated_keywords: repeated,
-    };
-    ctx.state.session.tools = ctx.state.session.tools || {};
-    ctx.state.session.tools.outlier = { job: null, result };
-    // Re-render through the store emitter (the view re-renders on ref change).
-    import("../store.js").then(({ emit }) => emit());
-  }
-
-  function computeRepeated(titles) {
-    const stopWords = new Set(["the", "and", "to", "of", "in", "for", "is", "on", "that", "by", "this", "with", "i", "you", "it", "not", "or", "be", "are", "from", "at", "as", "your", "all", "have", "new", "how", "what", "we", "my", "so", "up", "out", "if", "about", "who", "get", "which", "các", "và", "của", "cho", "với", "là", "trong", "để", "có", "không", "một", "những", "được", "này", "cũng", "đến", "khi", "người", "như", "ra", "về", "từ", "làm", "rằng"]);
-    const counter = new Map();
-    for (const title of titles) {
-      const words = (title.toLowerCase().match(/\b\w+\b/g) || []).filter((word) => !/^\d+$/.test(word) && word.length > 2 && !stopWords.has(word));
-      const seen = new Set();
-      for (const word of words) {
-        if (!seen.has(word)) {
-          seen.add(word);
-          counter.set(word, (counter.get(word) || 0) + 1);
-        }
-      }
-      for (let index = 0; index < words.length - 1; index += 1) {
-        const phrase = `${words[index]} ${words[index + 1]}`;
-        counter.set(phrase, (counter.get(phrase) || 0) + 1);
-      }
-    }
-    return [...counter.entries()]
-      .filter(([, count]) => count > 1)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 100)
-      .map(([word, count]) => ({ "Keyword / phrase": word, Videos: count }));
   }
 
   const closeButton = document.createElement("button");

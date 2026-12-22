@@ -145,6 +145,11 @@ COPY frontend /tmp/frontend-src
 RUN python /tmp/version_frontend.py /tmp/frontend-src /app/youtube/frontend \
     && rm -rf /tmp/frontend-src /tmp/version_frontend.py
 
+# Vendor model sync worker: registers provider chat models that FreeLLMAPI's
+# signed catalog does not carry yet through FreeLLMAPI's own admin API on
+# loopback (supervisord [program:model_sync]). Stdlib only.
+COPY scripts/sync_provider_models.py /app/model-sync/sync_provider_models.py
+
 # Container process configuration
 COPY deploy/combined/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY deploy/combined/healthcheck.mjs /usr/local/bin/healthcheck.mjs
@@ -155,6 +160,7 @@ COPY deploy/combined/Caddyfile /etc/caddy/Caddyfile
 ENV FREELLMAPI_COMMIT_SHA=${FREELLMAPI_COMMIT}
 
 RUN chmod 755 /usr/local/bin/entrypoint.sh \
+    && python -m py_compile /app/model-sync/sync_provider_models.py \
     && caddy version \
     && node --version \
     && python -c "import fastapi, uvicorn, yt_dlp, imageio_ffmpeg, pandas, supervisor; print('runtime imports ok')"

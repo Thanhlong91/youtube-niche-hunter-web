@@ -594,6 +594,34 @@ Persistence/ops:
   `Four`). Basic smoke 18/18; versioned assets 19/19 match local bytes
   (`?v=d0c3015cb965`); full unit suite 146 tests OK.
 
+### Routing rank override for GLM 5.3 (applied live 2026-12-22)
+
+- **Report:** the model-priority score ranked GLM 5.3 highest, which looked
+  wrong. `GET /api/fallback/routing` showed `nvidia | z-ai/glm-5.3-flash`
+  above `qwen/qwen3.8-27b` because unmeasured models share the same reliability
+  (Beta(1,1) → 0.5) and speed prior (0.6), so the catalog
+  `intelligenceRank` decides the order: Frontier rank 23 scored 0.9952
+  intelligence versus rank 39 at 0.9848. The two keyless Frontier GLM 5.3 rows
+  (rank 17) also tied Qwen3.8 Max at the catalog top.
+- **Fix (admin API only, no upstream edits):** `PATCH /api/models/{id}` with
+  `{"intelligenceRank": 60}` on the four Frontier GLM 5.3 catalog rows:
+  - id `464` `nvidia` `z-ai/glm-5.3-flash` (23 → 60)
+  - id `256` `unorouter` `glm-5.3-flash:free` (23 → 60)
+  - id `536` `blaze` `free/glm-5.3` (17 → 60)
+  - id `255` `unorouter` `glm-5.3:free` (17 → 60)
+  The overrides are persisted in `/data/freellmapi/freeapi.db` (`hasOverrides:
+  true`, `overrideFields: ["intelligenceRank"]`) and survive catalog syncs and
+  image redeploys. The Gateway/disabled GLM 5.3 variants (ids `531`, `538`,
+  `570`, `611`, `618`, `649`) already scored low and were left unchanged.
+- **Live verification:** after the PATCH, GLM 5.3's intelligence axis dropped
+  from 1.0000/0.9952 to 0.9741 and its routing score from 0.5900/0.5893 to
+  0.5861 under the active `reliable` strategy; it no longer tops the routing
+  table. Among measured keyed rows, `qwen/qwen4-35b-a3b` leads at 0.7465;
+  among the unmeasured configured Frontier rows, `qwen3.8-27b` (0.5877) now
+  sits above GLM 5.3 Flash (0.5861). The chain switches and strategy were not
+  modified by this fix. To restore upstream ranks later, PATCH
+  `intelligenceRank` back to the catalog values (17 or 23).
+
 ## 7. Security notes
 
 - The YouTube URL is public; its existing warning about cookies and the

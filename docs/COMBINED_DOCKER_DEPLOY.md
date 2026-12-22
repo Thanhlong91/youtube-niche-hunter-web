@@ -1,6 +1,6 @@
 # Combined Docker App: YouTube Niche Hunter + FreeLLMAPI
 
-> Status: **deployed 2026-12-21.** The combined app is live on Altare in the
+> Status: **deployed 2026-12-22.** The combined app is live on Altare in the
 > single free Docker App slot. Use this guide for the architecture, operations,
 > custom provider setup and rollback details.
 
@@ -8,22 +8,23 @@ Live URLs:
 
 - YouTube Niche Hunter: <https://yt-niche.go.altare.global>
 - FreeLLMAPI dashboard/API: <https://yt-niche-llm.go.altare.global>
-- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-92b6e176c3cdfb3b59c44c4ace330529665bf208`
+- Image: `ghcr.io/thanhlong91/youtube-niche-hunter-web:sha-9d6c1c17a43d1da6d1a018e16ad4b8407e208b5f`
 - Altare location: `cz-prg` (Prague); data folder: `/data`
 
 ## What this image contains
 
-One image (`Dockerfile`) runs three processes under `supervisord`:
+One image (`Dockerfile`) runs four processes under `supervisord`:
 
 | Process | Runs as | Listens on | Publicly reachable? |
 | --- | --- | --- | --- |
 | Caddy reverse proxy | `app` (uid 10001) | `$PORT` (default `8080`) | Yes, the only Altare app port |
 | YouTube Niche Hunter (`web.server:app`, FastAPI + static SPA) | `app` | `127.0.0.1:8501` | Only through Caddy |
 | FreeLLMAPI `v0.16.80` (unmodified upstream build) | `app` | `127.0.0.1:3001` | Only through Caddy |
+| Provider model sync worker (`scripts/sync_provider_models.py --loop`) | `app` | none (calls `127.0.0.1:3001` admin API) | No |
 
 The entrypoint starts as root only long enough to generate/read the encryption
 key and chown `/data` to `app`; supervisord then drops privileges with
-`user=app` for all three programs.
+`user=app` for all four programs.
 
 Caddy picks the backend from the public hostname. Altare's edge replaces
 `Host` with its internal origin address and preserves the public name in
@@ -72,10 +73,12 @@ string manually or overwrite a previously cached plain asset URL in place.
 
 | File | Purpose |
 | --- | --- |
-| `Dockerfile` | Multi-stage image: Node 24 builds FreeLLMAPI from the pinned tag `v0.16.80` (commit `0e1bfea…`) and prunes production deps; Python 3.12 runtime adds the YouTube app, Node binary, Caddy and supervisor. |
+| `Dockerfile` | Multi-stage image: Node 24 builds FreeLLMAPI from the pinned tag `v0.16.80` (commit `0e1bfea…`) and prunes production deps; Python 3.12 runtime adds the YouTube app, model sync worker, Node binary, Caddy and supervisor. |
 | `.dockerignore` | Keeps data, caches, `.env`, tests, docs and old deploy folders out of the build context. |
 | `deploy/combined/entrypoint.sh` | Creates `/data` subfolders, generates/loads the FreeLLMAPI encryption key, normalises `LLM_HOST`/`LLM_HOST_ALT`, chowns `/data` to `app`, exports env, starts `supervisord`. |
-| `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`) and uvicorn (`127.0.0.1:8501`) as the unprivileged `app` user. |
+| `deploy/combined/supervisord.conf` | Starts Caddy, FreeLLMAPI (`PORT=3001 HOST=127.0.0.1`), uvicorn (`127.0.0.1:8501`) and `model_sync` as the unprivileged `app` user. |
+| `scripts/sync_provider_models.py` | Stdlib-only worker/CLI: adds NVIDIA and Cloudflare chat models missing from FreeLLMAPI's catalog through its admin API, tests each new row, disables failures (see below). |
+| `tests/test_model_sync.py` | Unit tests for NVIDIA filtering, Cloudflare parsing/pagination, add/test/disable flow, idempotency and credential resolution (fake API, no network). |
 | `deploy/combined/Caddyfile` | Host/forwarded-host routing, unbuffered SSE, rewrites `Host`/`X-Forwarded-Host` + `X-Forwarded-Proto: https` for Altare-forwarded requests (FreeLLMAPI and YouTube). |
 | `deploy/combined/healthcheck.mjs` | `HEALTHCHECK`: checks YouTube `/health` and FreeLLMAPI `/api/ping` both directly and through Altare's `Host` + `X-Forwarded-Host` path, including `LLM_HOST_ALT` when set. |
 | `deploy/combined/version_frontend.py` | Build step: copies `frontend/` into the image with `?v=<content hash>` on HTML asset URLs and relative JS module imports so edge caches refresh on every frontend change. |
@@ -104,6 +107,12 @@ variables together are limited to 200 entries / 32 KB.
 | `YOUTUBE_NICHE_DATA_DIR` | `/data/youtube` | YouTube SQLite sessions/watchlist/cache/cookies/download temp. |
 | `FREEAPI_DB_PATH` | `/data/freellmapi/freeapi.db` | FreeLLMAPI SQLite database. |
 | `YOUTUBE_LLM_BASE_URL` | `http://127.0.0.1:3001/v1` | Internal loopback base URL exported for optional use; not a public endpoint. |
+| `MODEL_SYNC_ENABLED` | `1` | Set `0` to keep the `model_sync` worker idling (it still stays alive so supervisord does not restart it). |
+| `MODEL_SYNC_INTERVAL_HOURS` | `12` | Hours between sync runs (minimum 5 minutes). On API failure the worker retries after 15 minutes. |
+| `MODEL_SYNC_INITIAL_DELAY_SECONDS` | `60` | Delay before the first sync after container boot, giving FreeLLMAPI time to initialize. |
+| `MODEL_SYNC_PLATFORMS` | `nvidia,cloudflare` | Comma-separated subset of platforms to sync. |
+| `MODEL_SYNC_TEST` | `1` | Set `0` to skip the post-add `POST /api/models/{id}/test` check (not recommended). |
+| `MODEL_SYNC_EMAIL`, `MODEL_SYNC_PASSWORD` | unset | Optional admin overrides; normally the worker reads `admin.email` / `admin.password` from `FREEAPI_CONFIG_JSON`. |
 
 The image also sets `FREELLMAPI_INSTALL_METHOD=docker` (upstream behaviour) and
 `NODE_ENV=production`, and displays `FREELLMAPI_COMMIT_SHA` on the dashboard.
@@ -296,6 +305,61 @@ curl -s https://<llm-host>/v1/chat/completions \
 `GET https://<llm-host>/v1/models` lists the selectable models. The public
 YouTube host must never route to `/v1/*` or expose the unified key.
 
+### Periodic provider model sync
+
+FreeLLMAPI's model rows come from its signed upstream catalog
+(`https://api.freellmapi.co/v1/latest`), not from each provider's live API, so
+new NVIDIA / Cloudflare models may be absent until the catalog catches up (the
+free monthly tier can lag weeks). The image ships an unmodified FreeLLMAPI and
+works around this through its documented admin API; no upstream source or
+database changes are made.
+
+`scripts/sync_provider_models.py --loop` runs under `supervisord`
+(`[program:model_sync]`, as `app`) and every `MODEL_SYNC_INTERVAL_HOURS` (12 h):
+
+1. Logs in with the `admin` block from `FREEAPI_CONFIG_JSON` (or
+   `MODEL_SYNC_EMAIL` / `MODEL_SYNC_PASSWORD`), then reads `GET /api/models`.
+2. Reveals the stored NVIDIA and Cloudflare key via
+   `POST /api/keys/{id}/reveal` with `X-Reauth-Password`.
+3. Fetches provider lists: NVIDIA `GET https://integrate.api.nvidia.com/v1/models`
+   (chat/reasoning/VLM entries only; embeddings, rerankers, detectors, PII and
+   guard models are filtered out) and Cloudflare Workers AI model search
+   (paginated, `task.name == "Text Generation"`, carrying `context_window`,
+   `function_calling` and `vision` properties).
+4. Diffs against existing `(platform, modelId)` rows and creates only missing
+   ones with `POST /api/models` (`source: custom`, appended at the end of
+   `fallback_config`).
+5. With testing on, calls `POST /api/models/{id}/test` for each new row and
+   disables failures (`PATCH {"enabled": false}`) so broken/paid-only models
+   never enter active routing. Logs never contain provider keys or passwords.
+
+Notes:
+
+- **Idempotent:** a second run creates nothing. A disabled row is still a known
+  row; to retry one later (for example after upgrading a provider plan), enable
+  it from the dashboard or delete it and let the next sync re-add it.
+- **Cloudflare free plan caveat:** models marked `require_workers_paid`
+  (currently `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, `-1214`,
+  `@cf/thinkingmachines/inkling-2-small`, `@cf/zai-org/glm-5.3`) fail on the
+  Workers Free plan with `403 ... not available on the Workers Free plan` and
+  are auto-disabled. Other Cloudflare entries may reject free accounts or return
+  model-specific errors; the test handles that per model. Existing Cloudflare
+  free-limit cooldowns can return transient `paused` / `429` responses; retry
+  later or add more provider keys.
+- **One-time/manual run** (from any machine with the admin password), with
+  `--dry-run` to preview:
+
+  ```sh
+  python scripts/sync_provider_models.py --base-url https://<llm-host> --dry-run
+  python scripts/sync_provider_models.py --base-url https://<llm-host> --platforms cloudflare
+  ```
+
+  Without `--email/--password`, set `MODEL_SYNC_EMAIL` and
+  `MODEL_SYNC_PASSWORD` (or pass `FREEAPI_CONFIG_JSON` in the environment).
+  `--no-test` skips step 5, and `--loop` turns the script into the supervised
+  worker. Each sync logs a `[model-sync] summary: added=… tested=… passed=…
+  failed=… disabled=… known=… errors=…` line.
+
 ## 5. Cutover from the current Python server
 
 1. **Back up first.** Download the old server's data
@@ -307,7 +371,7 @@ YouTube host must never route to `/v1/*` or expose the unified key.
 3. **Create the Docker App** as in section 3 while the old server still runs (if
    the free plan blocks a second app because the slot is occupied, take a final
    backup and remove the old server first). Watch `altr logs <app> --tail 100`
-   until supervisord reports all three programs running.
+   until supervisord reports all four programs running.
 4. **Smoke test** (section 6). Fix hostnames/env before deleting anything else.
 5. **Remove the old Python server** once both services pass. No automatic
    migration is performed: old in-memory/DB sessions and the watchlist are not
@@ -481,6 +545,55 @@ Persistence/ops:
   ownership, applies `chmod 700`/`chmod 600`, and `supervisord.conf` runs all
   programs as `user=app`; FreeLLMAPI startup logs are consistent with that.
 
+### Feature 2026-12-22: periodic provider model sync (`sha-9d6c1c17a43d1da6d1a018e16ad4b8407e208b5f`)
+
+- **Problem:** NVIDIA and Cloudflare vendor APIs listed newer chat models than
+  FreeLLMAPI exposed (`qwen/qwen4-35b-a3b`, DeepSeek v4.1 Flash on Workers AI,
+  etc.). FreeLLMAPI was already current (`v0.16.80`, latest catalog snapshot);
+  the gap is upstream catalog curation, not a broken install.
+- **Fix (no upstream edits):** new `scripts/sync_provider_models.py` (stdlib
+  only) and `tests/test_model_sync.py` (12 tests), copied into the image and
+  run by a fourth supervisord program `model_sync` every 12 h using the admin
+  API on loopback. It reveals stored provider keys via `/api/keys/{id}/reveal`
+  with `X-Reauth-Password`, filters NVIDIA to chat models and Cloudflare model
+  search to `Text Generation`, registers missing rows with `POST /api/models`,
+  tests each new row, and disables failures. Secrets are redacted from logs.
+- **Deployed:** commit `9d6c1c1`; GitHub Actions `publish-image.yml` run
+  `50938685428` succeeded; pinned deploy went live at
+  `2026-12-22T00:52:47Z`. Startup logs show `caddy`, `freellmapi`, `youtube` and
+  `model_sync` all spawned/RUNNING as `app`; the worker started at
+  `2026-12-22T00:52:54Z` (`base=http://127.0.0.1:3001 platforms=nvidia,cloudflare
+  interval=12h test=on`) and completed its first sync after the 60 s delay.
+- **First live sync result:** `[nvidia] vendor chat models: 19, already known:
+  10, new: 9`; `[cloudflare] vendor chat models: 27, already known: 13, new:
+  14`; `summary: added=23 tested=23 passed=6 failed=17 disabled=17 known=23
+  errors=0`. New rows `627–649` (source `custom`); 6 enabled:
+  - NVIDIA (4): `nvidia/nemotron-3.5-super-vl-120b-a12b`,
+    `qwen/qwen4-35b-a3b`, `thinkingmachines/inkling-2-mini`,
+    `thinkingmachines/inkling-2-small`.
+  - Cloudflare (2): `@cf/google/gemma-4-26b-a4b-it`,
+    `@cf/zai-org/glm-4.7-flash`.
+  - The 17 auto-disabled new rows failed for concrete reasons: NVIDIA 404 /
+    not-found-for-account (e.g. `bigcode/starcoder2-15b`,
+    `google/gemma-3-*`, `nvidia/cosmos-reason2-8b`), an NVIDIA timeout
+    (`moonshotai/kimi-k3.1-pro`), Cloudflare `403` Workers Free plan
+    (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`, `-1214`,
+    `@cf/thinkingmachines/inkling-2-small`, `@cf/zai-org/glm-5.3`),
+    not-allowed-for-account (`@cf/swiss-ai/apertus-v1.5-8b`), or `400`
+    wrong input contract / no model config (`@cf/cloudflare/clairic*`,
+    `clef*` and `@cf/utter-project/eurollm-9b-it`).
+- **Live verification:** `GET /api/models` now returns 521 rows (was 498); rows
+  `627–649` are `custom`, 6 enabled / 17 disabled. `/v1/models` returns 361
+  entries and lists the new enabled models under FreeLLMAPI's normalized IDs
+  (e.g. `qwenqwen4-35b-a3b`, `nvidianemotron-3.5-super-vl-120b-a12b`,
+  `thinkingmachinesinkling-2-mini`, `cfgooglegemma-4-26b-a4b-it`,
+  `cfzai-orgglm-4.7-flash`). Real `/v1/chat/completions` calls succeeded for
+  `qwen/qwen4-35b-a3b` (HTTP 200) and, after waiting out a transient
+  free-limit cooldown (`429 paused` / initial edge `502`), for
+  `@cf/google/gemma-4-26b-a4b-it` and `@cf/zai-org/glm-4.7-flash` (HTTP 200,
+  `Four`). Basic smoke 18/18; versioned assets 19/19 match local bytes
+  (`?v=d0c3015cb965`); full unit suite 146 tests OK.
+
 ## 7. Security notes
 
 - The YouTube URL is public; its existing warning about cookies and the
@@ -490,8 +603,9 @@ Persistence/ops:
   `/data/freellmapi` is mode 700 and `.encryption-key` mode 600. Protect the
   FreeLLMAPI hostname; optionally restrict it in Altare DNS firewall or set
   `ALLOWED_HOSTS` so an unexpected Host header cannot reach it.
-- All three services run as the unprivileged `app` user (uid 10001); only the
-  short-lived entrypoint runs as root to chown `/data` and generate the key.
+- All services run as the unprivileged `app` user (uid 10001), including the
+  model sync worker; only the short-lived entrypoint runs as root to chown
+  `/data` and generate the key.
 - `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` prevents a custom provider URL from
   targeting loopback/private ranges inside the container.
 - Caddy matches Altare's `X-Forwarded-Host` for service routing. For forwarded
@@ -542,5 +656,24 @@ Persistence/ops:
   `deploy/combined/Caddyfile`). Do not disable the origin guard.
 - **Config JSON ignored at startup:** check logs for `[config]` warnings; if an
   admin already exists the `admin` block is skipped by design.
+- **A newly launched NVIDIA / Cloudflare model is missing from FreeLLMAPI:** the
+  worker only sees it after the provider lists it and after the next sync
+  window (default every 12 h). Check logs for `[model-sync]` lines, preview
+  with `scripts/sync_provider_models.py --base-url ... --dry-run`, or run it
+  with `--platforms nvidia` / `--platforms cloudflare`. A row that is disabled
+  was auto-disabled because its live test failed; inspect the `test FAILED`
+  line (paid-plan `403`, account access, timeout, unsupported input contract)
+  before re-enabling it in the dashboard. Vendor search endpoints and catalogs
+  can also differ from what a specific account is entitled to call.
+- **Model sync logs `no admin credentials` or login failure:** the supervised
+  worker reads `admin.email` / `admin.password` from `FREEAPI_CONFIG_JSON`; if
+  the dashboard password was changed after first boot, update that block (or
+  set `MODEL_SYNC_EMAIL` / `MODEL_SYNC_PASSWORD` explicitly). Never put provider
+  API keys in these env vars; the worker reveals stored keys on loopback.
+- **Cloudflare model returned `429 ... paused by provider free limits` or a
+  brief `502` after adding it:** the key hit Workers AI's free-tier rate limit.
+  Wait for the cooldown (about 1 minute in the observed case) or add more
+  provider keys; the model itself remains enabled. For `403 ... not available
+  on the Workers Free plan`, a paid Workers plan is required for that model.
 - **YouTube bot-check on downloads:** unchanged from `docs/ALTARE_DEPLOY.md`;
   datacenter IPs may require browser cookies for YouTube.
